@@ -1,0 +1,3 @@
+[submodule "themes/minos"]
+	path = themes/minos
+	url = https://github.com/rurban/hugo-theme-minos

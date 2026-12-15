@@ -1,0 +1,398 @@
++++
+date = "2026-12-15"
+title = "cperl 5.32c"
+tags = [ "cperl", "jit", "hash", "symtab" ]
++++
+
+# Introduction
+
+cperl is back. After four years of standstill (the last commit was in July 2022) the
+[perl11/cperl](https://github.com/perl11/cperl) repository is unarchived and
+under active development again, thanks to the sponsoring of **Anthropic** with
+a Claude Ultra plan. Most of the work below was done in a few weeks with oh-my-pi
+as pair programmer: reading the old WIP branches from 2016-2020, rebasing them,
+finishing them, fixing the CI, benchmarking and writing the docs. Every change
+went through the full test suite on 12 CI configurations.
+
+This post describes the major new features of the upcoming **cperl 5.32.0c**.
+See [STATUS](https://perl11.github.io/cperl/STATUS.html) and [perlcdelta](https://perl11.github.io/cperl/perlcdelta.html) for the full list.
+
+# perl5 5.32.0
+
+cperl is now based on perl5 5.32.0 ([#416](https://github.com/perl11/cperl/issues/416)),
+including the upstream chained comparisons `0 < $x <= $y < 256` and the
+Unicode operators `≤ ≥ ≠` ([#401](https://github.com/perl11/cperl/issues/401)),
+and all the perl5 security fixes since then, see below.
+It made no much sense to merge all of 5.34-5.44 into it, because perl5 development is still at glacial speed, and there was not much done. try/catch, their own attempt of classes, which make no sense at all without types, native booleans, `defer`/`finally`, `^^`, `for my ($k, $v)`, `0o` octals.
+
+# Macros
+
+Macros are already implemented in [p2](https://github.com/perl11/p2), see
+below. cperl now has them too, as S06-style macros harmonized with perl5
+([#261](https://github.com/perl11/cperl/issues/261)), with
+`use experimental 'macros';`. A `macro` is a lexical sub which runs at
+compile-time, when its call is parsed. It gets the syntax trees of its args, and
+the call is replaced by the syntax tree it returns. A `quasi` block quotes code,
+which is not run in the macro but returned as syntax tree. Inside a `quasi` the
+code in backticks is run in the macro, and its value is spliced into the quoted
+code: the syntax tree of a macro arg or of another `quasi`, or a plain value as
+literal.
+
+    use experimental 'macros';
+    macro sq($x) { quasi { `$x` * `$x` } }
+    print sq(7);                  # print 7 * 7;
+    macro LOG($message) {
+        quasi { print STDERR `$message` } if DEBUG;
+    }
+
+The macros are hygienic: the lexicals of the macro itself in a `quasi` are
+captured as values, all other variables are looked up in the scope of the
+caller.
+
+    macro hygienic($ast) { my $x = 3; quasi { $x + `$ast` } }
+    my $x = 4;
+    print hygienic($x);           # 7
+
+Operator macros are declared with a quoted symbol or a word and `:infix`,
+`:prefix` or `:postfix`. An `:infix` macro for a builtin binary operator
+replaces it in its lexical scope, others add new operators:
+
+    macro '+' :infix ($l, $r) { quasi { `$l` . `$r` } }
+    macro '!!' :postfix ($o) {
+        quasi { die "undefined\n" unless defined `$o`; `$o` }
+    }
+    macro comet :infix ($l, $r) { quasi { `$l` . "<>" . `$r` } }
+
+Not yet supported are `:circumfix` and `:postcircumfix` operators, the `quasi`
+attributes `:ast`, `:lang` and `:unquote`, the `COMPILING::` pseudo-package and
+the introspection of syntax trees. See
+[perlcperl](https://perl11.github.io/cperl/perlcperl.html#Macros).
+
+# p2: macros and natively compiled grammars
+
+The sister project [p2](https://github.com/perl11/p2), the perl5 and perl6 frontends
+on the potion VM with its jit, got the macros first, as planned since 2013 as
+compile-time parser extensions (see the
+[p2 extensions](https://github.com/perl11/p2/blob/master/doc/p2-extensions.md)).
+The p6 frontend has perl6 macros with `quasi` and `{{{ }}}` unquotes, expanded when
+the call is translated, with the arguments as syntax trees:
+
+    use experimental :macros;
+    macro twice($e) { quasi { {{{$e}}} + {{{$e}}} } }
+    say twice(21);                 #=> 42
+    macro scaled($a, $b) { quasi { {{{$a}}} * 10 + {{{$b}}} } }
+    say scaled(1 + 1, 3) + 1;      #=> 24
+
+The p5 frontend has operator macros: infix macros overriding the builtin
+`+ - * / . == < > <= >=`, and new prefix, postfix and word or symbol infix user
+operators.
+
+p2 also compiles **perl6 grammars natively**. A `grammar NAME { token|rule|regex
+R { ... } }` is translated at declaration time into a PEG grammar for greg, the
+parser generator p2 uses for its own syntax, compiled with the C compiler into a
+shared library, cached by the hash of its source in `.p2-syntax/`, loaded with
+`dlopen` and bound to `NAME`. So a grammar runs as native C parser code, not
+interpreted by a regex engine, and is only compiled again when it changes:
+
+    use v6;
+    grammar Calc {
+        token TOP { <num> [ '+' <num> ]* }
+        token num { <[0..9]>+ }
+    }
+    say Calc.parse("1+22+3") ?? "match" !! "no match"; #=> match
+
+`parse` returns a match object tree with `.from` and `.to`, `$/` and `$<name>`,
+with actions, `subparse`, `<.rule>`, `before`, `proto token` with
+`op:sym<..>` alternatives, ratchet, the `~` goal operator, and grammar
+inheritance with `grammar B is A`. It is a subset of perl6 grammars yet.
+The same Syntax objects wrap the potion, p5 and p6 parsers, which is the base
+for the dynamic syntax extensions planned for p2.
+
+# The LLVM jit, perl -j
+
+The old 2017 LLVM jit branch ([#220](https://github.com/perl11/cperl/issues/220))
+did not even link anymore. It is now rewritten for current LLVM (15 to 22) with
+the ORC LLJIT, as the new extension `jit`, which links to libLLVM and is only
+loaded by the new switch `-j[N]`. A perl without `-j` does not load libLLVM, so
+the startup is unchanged.
+
+    ./Configure -des -Dusellvmjit
+    perl -j  script.pl  # jit the subs after their first call, the main program, hot loops
+    perl -j3 script.pl  # after 3 calls
+
+It is a method jit: one LLVM function per sub or hot loop, which calls the same
+pp functions for each op as the interpreter, but without the run loop dispatch.
+The `op_next` and `op_other` branches become direct jumps, and the constant
+fields of the ops are folded into the code. Sort blocks and regex code blocks,
+which are run by nested run loops, are jitted too, and hot loops in subs called
+only once are entered on-stack, with a counter on the loop back edge.
+
+## Inlining with the bitcode
+
+When clang of the same LLVM is found, `auto/jit/pp.bc` holds the LLVM bitcode of
+`pp_hot.c`, `pp.c` and `pp_type.c` with the typed and native ops. With
+`PERL_JIT_INLINE=1` the jit inlines the small pp functions (up to 100 LLVM
+instructions, or `PERL_JIT_INLINE=N`), with the addresses of the ops and of
+perl's globals as constants, and an O2 pass afterwards.
+
+## The code cache
+
+Loading the bitcode and compiling cost time. So with `PERL_JIT_CACHE=1` the jit
+saves the compiled code of each optree as an object file in `.jitcache/` next to
+the source file (or in the directory given), keyed by a hash of the perl, the
+jit, LLVM, the CPU, the inlining and the ops. A warm-up run dumps the prejitted
+code, and the later runs only load and link it, without live jitting:
+
+    PERL_JIT_CACHE=1 PERL_JIT_INLINE=1 perl -j s.pl  # warm-up, dumps
+    PERL_JIT_CACHE=1 PERL_JIT_INLINE=1 perl -j s.pl  # loads the code
+
+The live code embeds the addresses of the ops and of perl's functions as
+immediates. The cached code refers to them as relocations, resolved to the
+same immediates by the linker when loaded, so it is as fast. Only directories
+and files owned by the user and not writable by others are used, as the cached
+files are loaded as code.
+
+## Performance
+
+It is not faster yet. Current CPUs predict the indirect calls of the
+run loop very well, and the jitted code still calls the generic ops, which
+handle all types of values. Instructions of a warm call in millions, counted
+with the hardware counters, of the inlined live and cached code, and of the
+first cold run with the startup and compiling, or loading the cache:
+
+| benchmark | perl | -j live | -j cached | first: perl | live | cached |
+|---|---:|---:|---:|---:|---:|---:|
+| concat | 895 | 839 | 868 | 1791 | 2478 | 1772 |
+| fib | 330 | 309 | 306 | 662 | 1391 | 648 |
+| loop | 1566 | 1439 | 1491 | 3134 | 3615 | 3018 |
+| loop int | 981 | 811 | 813 | 1964 | 2423 | 1662 |
+
+The cached code is within 4% of the live code, and a cold run with the cache is
+already faster than the interpreter. `loop int` uses the new native types, which
+the jit inlines: 17% fewer instructions. The real speedup needs ops specialized
+on the types of their values, which is the planned tracing jit.
+
+# Native types
+
+The old `feature/gh14-native-types` branch from 2020 is finished and merged
+([#14](https://github.com/perl11/cperl/issues/14)). Expressions with the native
+`int`, `uint` and `num` lexicals and numeric constants are compiled to native
+ops, which pass raw unboxed values to each other on the stack, without SVs.
+Native int and uint arithmetic wraps around on overflow, as in C.
+
+    my int $s = 0;
+    for my int $i (1..1000) { $s += $i * 2 }
+
+**Natively typed arrays**: `my int @a`, `my uint @a`, `my num @a` and shaped
+arrays like `my int @a[N]` store their values unboxed in one contiguous buffer,
+without an SV per element. This is a massive memory win: 1e6 `int` elements
+take about 8 MB instead of 33 MB, 4x less. Elements are only boxed when they
+reach generic code; aliases such as `\$a[0]`, `foreach`, `map`/`grep` and sub
+arguments go through a proxy which reads and writes the element, as for tied
+arrays. Native element fetch and store, `push`/`pop`, the length and `$#a` stay
+unboxed in native expressions, and numeric `sort` and `reverse` work in place on
+the raw buffer. Native arrays have no undef elements, new elements are 0. They
+cannot be tied or shared with `threads::shared`, and XS gets boxed values via
+`av_fetch`, never the raw buffer. B::C and the bytecode compiler save them
+natively too.
+
+    my int @a = (1..1_000_000);   # 8 MB, not 33 MB
+    my int $sum = 0;
+    $sum += $a[$_] for 0..$#a;
+
+Native `str` is not done yet.
+
+# Subs, the inliner and the op cloner
+
+The **sub inliner** ([#23](https://github.com/perl11/cperl/issues/23)) is finally
+merged. Small subs, up to 10 ops, with `@_` only accessed via `$_[N]`, `shift`
+or `pop`, without loops, calls, `caller`, `wantarray`, `goto`, `eval`, closures
+or `state` vars, are inlined into their callers. The pristine optree of each new
+sub is cloned into an inline cache by the new **op cloner**, which copies the
+optree with all its `op_next`/`op_other` links and remaps the pad slots into the
+caller's pad: named lexicals get hidden names, the targets new temps, and the
+`@_` accesses are replaced by the arguments. Constants and lexical arguments are
+aliased, all other arguments are evaluated once into hidden lexicals. Each
+inlined call is guarded by the new `cvcheck` op, which checks that the glob still
+holds the inlined sub, and otherwise does the original call, e.g. after Memoize,
+a redefinition or `local *name`. `no inline;` disables it lexically, `-Dk` shows
+the decisions.
+
+Many old bugs of subs and signatures are fixed:
+
+* `goto &sub` into or between subs with signatures leaked the call depth, so
+  100 calls of `goto &Test::More::ok` warned "Deep recursion" although nothing
+  recursed. A `goto` to a running signature sub reused its lexicals, the
+  caller's `@_` was not restored, and `goto` between two signature subs with
+  more than one argument crashed ([#409](https://github.com/perl11/cperl/issues/409)).
+* `goto &sub` from a signature sub to a sub without signature set the stack
+  pointer of the signature call as `@_` of the caller, which corrupted `@_`.
+* With `use feature 'signatures'` an empty `()` is an empty signature, not an
+  empty prototype, as in perl5 ([#405](https://github.com/perl11/cperl/issues/405)).
+* Return types of coretypes, as in `sub f () :int`, were ignored when the type
+  was not used before.
+* `Foo->import` without an import method left a freed dummy method in the
+  stash, which namespace::autoclean and B saw as garbage
+  ([#427](https://github.com/perl11/cperl/issues/427)).
+* B::Deparse deparses `foreach` loops again ([#408](https://github.com/perl11/cperl/issues/408)).
+* `$SIG{__DIE__}` handlers leaving via `goto &sub` recursed until they crashed
+  (perl #123878).
+
+# Classes and native classes
+
+* Classes use the C3 mro by default now, with `next::method`, `next::can` and
+  `maybe::next::method`, without `use mro` ([#312](https://github.com/perl11/cperl/issues/312)).
+* **Native classes** ([#314](https://github.com/perl11/cperl/issues/314)):
+  `class NAME :native`, `is repr(CStruct)`, `is repr(CUnion)` and
+  `is repr(CPointer)` declare classes with mandatory native field types and the
+  field layout of a C struct or union. Their objects are passed to extern subs
+  as pointer to a C copy of their fields, which is copied back after the call;
+  `ffi::sizeof` and `ffi::offsetof` return the C layout.
+
+        use ffi;
+        class Point :native { has int $x; has int $y; }
+        extern sub memset(Point $p, int $c, size_t $n) :ptr;
+        my $p = Point->new(1, 2);
+        memset($p, 0, ffi::sizeof("Point")); # $p->x == 0
+
+* `Mu::new` stored its arguments as aliases into the new object and shared the
+  field defaults between all objects of a class; each object gets its own
+  copies now. The field defaults and types are read from the class, not the
+  current pad, so creating objects in subs, string evals or of classes from
+  other files works.
+* The ffi: lexical `my extern sub` and `state extern sub`, extern subs without
+  arguments, `:symbol("SYM")`, proper argument and return type conversions, and
+  package variables as `:native($lib)` arguments, which corrupted the outer pad
+  with threads ([#22](https://github.com/perl11/cperl/issues/22)).
+
+# SwissTable hashes
+
+Google's [SwissTable](https://abseil.io/blog/20180927-swisstables)
+([#378](https://github.com/perl11/cperl/issues/378)), as in my C version in
+[rurban/ctl](https://github.com/rurban/ctl), is now available as two compile
+options, both off by default:
+
+* `-Dusehashswiss`: open addressing with SwissTable control bytes, one entry per
+  slot of `HvARRAY`, 7 bits of the hash per slot in a separate control byte
+  array, compared 16 at once with SSE2 on x86_64, or 8 at once with portable
+  SWAR code on all other platforms, also on 32-bit. Tombstones on delete, a max.
+  load of 7/8 and quadratic probing over groups. `HE`, `HEK` and the API stay
+  the same, XS walking `HvARRAY` via `HeNEXT` still works.
+* `-Accflags=-DPERL_HASH_SWISS_INLINE`: the slots of plain hashes hold the
+  value, the hash and keys up to 8 bytes (4 on 32-bit) inline, without any `HE`
+  allocation. Stashes keep `HE` slots. The `HE*` API returns temporary `HE`
+  views of the slots, and `HvARRAY` is not available to XS anymore.
+
+The CPU time in ns per operation, optimized builds, medians of
+`Porting/bench-hash.pl`:
+
+| case | keys | chained | swiss | inline |
+|---|---|---:|---:|---:|
+| insert | 1e3 | 154 | 191 | 109 |
+| insert | 1e5 | 391 | 513 | 185 |
+| insert | 1e6 | 568 | 1059 | 768 |
+| hit | 1e5 | 123 | 102 | 109 |
+| hit | 1e6 | 152 | 216 | 225 |
+| miss | 1e6 | 144 | 116 | 97 |
+| delete | 1e6 | 245 | 396 | 362 |
+| iterate | 1e5 | 249 | 313 | 199 |
+| wordcount | - | 112 | 122 | 104 |
+| bytes/key | 1e6 | 106 | 110 | 53 |
+
+The inline slots halve the memory of large hashes and make inserts into hashes
+up to 1e5 keys 2x faster, and misses of large hashes 33% faster. But hits and
+deletes of large hashes are slower than the old chained hashes, which already
+had move-to-front collision lists and a 90% fill rate (see
+[cperl hash tables](cperl-hash-tables.html)): with perl's indirection through
+`SV`, `HE` and `HEK`, the control bytes are one more cache line, not one less.
+So both stay opt-in for now.
+
+# The flat symbol table
+
+The oldest wish ([#127](https://github.com/perl11/cperl/issues/127), 2016): get
+rid of the slow and huge hash of hashes for the symbol table. With
+`-Dusesymtabflat` all symbols live in one global SwissTable, `PL_symtab`, keyed
+by the full name `Pkg::name`. Stashes become virtual: they have no hash table of
+their own anymore, all keyed operations on `%Foo::` go to the flat table, and
+each stash only keeps the list of its own entries, so `keys %Foo::`, `each`, B
+and the mro walks work unchanged. A fully qualified name like
+`Foo::Bar::Baz::f` is found with one probe instead of one hash lookup per `::`
+level. Each key is hashed once with the configured `PERL_HASH`, combined with
+the hash of the package prefix.
+
+I also evaluated letting the glob names point into the flat table and making it
+a typed name table for method, stash, sub and mro names, to get rid of the
+shared `PL_strtab` entries. Rejected: `HEK`s store their keys inline, and the
+glob names already share their HEK with the stash entry, so the gain would only
+be 16-24 bytes per name, for a big change including B::C. `PL_strtab` stays.
+The work is on the `feature/gh127-gvflat` branch, the benchmarks are still to
+come.
+
+# More language features
+
+* Exact integer arithmetic with the compiler overflow builtins, now also on
+  32-bit, fixing wrong results at the IV/UV limits ([#2](https://github.com/perl11/cperl/issues/2)).
+* cperl versions with the `c` suffix are parsed everywhere: `use v5.32.0c`,
+  `package Foo 1.0c`, `use Foo 1.0c` ([#211](https://github.com/perl11/cperl/issues/211)).
+* Type checks of user classes on assignment under `use types`
+  ([#247](https://github.com/perl11/cperl/issues/247)).
+* Static read-only copy-on-write strings, `SVppv_STATIC`, as in perl5 blead,
+  needed by the compiler ([#8](https://github.com/perl11/cperl/issues/8)).
+
+# Security
+
+All perl5 security fixes since 5.32.0 were checked against cperl. 18 applied and
+are backported, among them CVE-2023-47038 (regcomp user-defined properties), the
+threads working directory race CVE-2025-40909, the Windows `cmd.exe` path
+CVE-2023-47039, pack size overflows, several regex and trie overflows, and fixes
+in Storable, Socket, Encode, Archive::Tar, CPAN::Meta::YAML, libnet and Pod::Text.
+The `tr///` heap overflow CVE-2024-56406 does not affect cperl: it was
+introduced in perl 5.33.1 by a change cperl never took.
+
+The bundled zlib is 1.4 (CVE-2018-25032), CPAN.pm (CVE-2023-31484) and
+HTTP::Tiny (CVE-2023-31486) now verify TLS certificates by default, and the
+jQuery in the Devel::NYTProf reports is updated.
+
+# Bug fixes
+
+All open bugs reported by other people were fixed, or documented where the fix
+belongs elsewhere. Among them:
+
+* the `perl -d` debugger: "Bizarre copy of CODE in block exit", XSLoader and
+  DynaLoader returning freed values, signature subs breaking `shift` in main
+  ([#360](https://github.com/perl11/cperl/issues/360));
+* static perls and `perlcc --staticxs` work again
+  ([#423](https://github.com/perl11/cperl/issues/423)), B::C with threads and
+  DEBUGGING ([#172](https://github.com/perl11/cperl/issues/172));
+* `getcwd` with paths longer than `PATH_MAX`
+  ([#270](https://github.com/perl11/cperl/issues/270)), case-insensitive
+  filesystems and microperl ([#424](https://github.com/perl11/cperl/issues/424)),
+  `make install` man pages ([#429](https://github.com/perl11/cperl/issues/429)),
+  the `-Dextras` endless loop ([#426](https://github.com/perl11/cperl/issues/426));
+* `make install-base` and `install-nobase` for a debloated base installation
+  ([#328](https://github.com/perl11/cperl/issues/328));
+* the public headers are `-Wconversion` clean
+  ([#203](https://github.com/perl11/cperl/issues/203)).
+
+The Coro patches for cperl (SLF calls via `enterxssub`, and the 5.24+ cancel
+crash [#365](https://github.com/perl11/cperl/issues/365)) are in
+[rurban/distroprefs](https://github.com/rurban/distroprefs), so `cpan Coro`
+just works if you installed my distroprefs.
+
+# CI
+
+Travis is gone. Every push is now tested with GitHub Actions on linux default,
+DEBUGGING, threads, quadmath, asan, the LLVM jit, the SwissTable variants,
+miniperl, macOS, and Windows MSVC and mingw64. The actions are locked by commit
+in a lockfile.
+
+# What's next
+
+* a tracing jit with type-specialized ops, the only way to make the jit really faster;
+* native `str`;
+* the flat symbol table benchmarks, and maybe making it the default;
+* ports of newer perl5 features: `builtin::`, stable booleans on top of
+  `SVppv_STATIC`, `defer`/`finally`, `^^`, `for my ($k, $v)`, `0o` octals;
+* and then the 5.32.0c release.
+
+Thanks again to Anthropic for the sponsoring, which made this possible.
