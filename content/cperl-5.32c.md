@@ -1,5 +1,5 @@
 +++
-date = "2026-12-15"
+date = "2026-12-16"
 title = "cperl 5.32c"
 tags = [ "cperl", "jit", "hash", "symtab" ]
 +++
@@ -325,8 +325,35 @@ a typed name table for method, stash, sub and mro names, to get rid of the
 shared `PL_strtab` entries. Rejected: `HEK`s store their keys inline, and the
 glob names already share their HEK with the stash entry, so the gain would only
 be 16-24 bytes per name, for a big change including B::C. `PL_strtab` stays.
-The work is on the `feature/gh127-gvflat` branch, the benchmarks are still to
-come.
+It is merged, but off by default.
+
+The benchmark (`Porting/bench-symtab.pl`, optimized `-O2` builds, CPU time per
+operation, median of 15 runs):
+
+| case | default ns/op | flat ns/op | change |
+|---|---:|---:|---:|
+| `Foo::Bar::Baz::f()`, resolved at compile-time | 48.5 | 49.3 | +2% |
+| `$A::B::C::D::x`, resolved at compile-time | 24.0 | 23.9 | 0% |
+| `&{"Foo::Bar::Baz::f"}()` | 270.1 | 209.0 | -23% |
+| `${"A::B::C::D::x"}` | 204.0 | 117.5 | -42% |
+| `${"Foo::x"}` | 120.1 | 103.6 | -14% |
+| `$Foo::Bar::Baz::{f}`, a stash entry | 65.8 | 80.8 | +23% |
+| `->can("f")` | 375.6 | 409.0 | +9% |
+| a method inherited over 3 levels | 113.7 | 155.4 | +37% |
+| export, `*{"Imp::f"} = \&{"Exp::f"}` | 761.4 | 995.8 | +31% |
+| compile, `eval` of a call and a variable | 7262 | 6966 | -4% |
+| `keys %Many::`, per symbol | 74.2 | 57.7 | -22% |
+| memory per symbol | 304 B | 327 B | +8% |
+| `-MPOSIX -MData::Dumper -MStorable -e1` | 20.76 ms | 20.16 ms | -3% |
+| `perl -e1` | 2.36 ms | 2.45 ms | +4% |
+
+Symbolic references get much faster, the deeper the package the more, and so
+do walks over a stash. Names resolved at compile-time are unaffected. But every
+single-key lookup in a stash, as for `can`, inherited methods and the imports
+of Exporter, now probes one big table instead of a small per-package hash,
+which is slower, and each symbol needs 8% more memory. Method calls and imports
+are much more common than symbolic references, so the flat symbol table stays
+off by default.
 
 # More language features
 
@@ -390,7 +417,7 @@ in a lockfile.
 
 * a tracing jit with type-specialized ops, the only way to make the jit really faster;
 * native `str`;
-* the flat symbol table benchmarks, and maybe making it the default;
+* a faster single-key lookup in the flat symbol table, to make it the default;
 * ports of newer perl5 features: `builtin::`, stable booleans on top of
   `SVppv_STATIC`, `defer`/`finally`, `^^`, `for my ($k, $v)`, `0o` octals;
 * and then the 5.32.0c release.
