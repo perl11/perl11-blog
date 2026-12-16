@@ -1,5 +1,5 @@
 +++
-date = "2026-12-15"
+date = "2026-12-16"
 title = "p2 news: perl5 and perl6 on potion"
 tags = [ "p2", "perl6", "potion" ]
 +++
@@ -485,6 +485,83 @@ XID_Start/XID_Continue ranges (generated from libu8ident), and p5 and p6 warn
 about mixed scripts and confusables per the TR39 security profile, as in cperl.
 The warnings name the source file and line. There is no NFC normalization yet.
 
+# SQL
+
+There is a third syntax now besides perl5 and perl6: SQL. `p2 --sql`,
+`potion --sql` or any `.sql` script runs SQL statements the way the
+`sqlite3` shell does: the same `a|b` list output, NULL as an empty field,
+the same error messages (`Parse error near line 3: no such table: t` with
+its `^--- error here` marker), the script goes on after an error and exits
+with 1 at the end. The shell commands `.open FILE` and `.backend btree|sqlite`
+work.
+
+    $ p2 --sql -e "create table t(a); insert into t values (1),(2); select sum(a) from t;"
+    3
+
+SQL can also be embedded in perl5 code. `use sql { .. }` is a closure that
+runs the statements when it is called; as a statement it runs at once. The
+parameters of a statement are the perl variables of that name, wherever they
+are: a lexical (`my`), an upvalue of a closure or a global (`our`, `$Pkg::x`).
+They are resolved by the compiler, like any other variable, and bound as SQL
+parameters, so there is no quoting and no SQL injection. A query returns an
+iterator, any other statement the number of changed rows:
+
+    use sql { CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, n REAL); };
+    for my $name (qw(ann bob cy)) {
+      my $n = length($name) * 1.5;
+      use sql { INSERT INTO t (name, n) VALUES ($name, $n); };
+    }
+    my $min = 2;
+    my $q = use sql { SELECT id, name FROM t WHERE id >= $min ORDER BY id };
+    my $it = $q->();
+    while (my $row = $it->next) { print join("|", @$row), "\n" }   # 2|bob, 3|cy
+    my $again = $q->();
+    my @rows = $again->all;         # the rows as array refs
+    my $up = use sql { UPDATE t SET n = n * 2 WHERE name <> 'ann' };
+    my $changed = $up->();          # 2
+
+`:x` and `@x` parameters name the variable `x` too, errors die with the
+sqlite message (`SQL error: no such table: t`), so `eval { }` catches them.
+
+The statements run with sqlite3 when p2 is built with it. Without it, or with
+`--sql-backend=btree`, they run with p2's own engine, `syn/sqlbt.c`: a SQL
+parser and executor over disk B+trees. A database `NAME.db` is two files:
+`NAME.db` is an append-only log of the catalog and the rows, `NAME.idx` holds
+the B+trees in 4 KiB pages, one per table keyed by the rowid and one per index
+keyed by (value, rowid). A missing or stale index file is rebuilt from the log.
+The SQL is a useful subset: CREATE/DROP TABLE and INDEX (UNIQUE too), INSERT,
+UPDATE, DELETE, SELECT with WHERE, GROUP BY, HAVING, DISTINCT, ORDER BY,
+LIMIT/OFFSET, the usual operators and functions, the aggregates, DEFAULT,
+sqlite's type affinity and comparison rules and its number formatting. A
+WHERE on the rowid or an indexed column is a B-tree range, anything else a
+scan. No joins, subqueries, triggers, views or transactions yet. The test
+scripts have one expected output for both engines, recorded from the sqlite3
+shell.
+
+A first benchmark, 20000 single-row INSERTs into a file database with a
+secondary index, then 5000 point queries by rowid, 5000 by the index, 500
+range queries of 500 rows, 20 full scans with GROUP BY, and 5000 single-row
+UPDATEs, each run as a script by `p2 --sql` (CPU seconds, best of 3, sqlite
+with `synchronous=OFF` and `journal_mode=OFF`, as the B-tree engine does not
+sync either):
+
+| phase   | sqlite 3.54 | p2 btree |
+|---------|------------:|---------:|
+| insert  |       1.669 |    0.962 |
+| point   |       0.217 |    0.124 |
+| index   |       0.244 |    0.132 |
+| range   |       0.071 |    0.138 |
+| scan    |       0.102 |    0.242 |
+| update  |       0.343 |    0.202 |
+
+The B-tree engine wins on the many small statements, where sqlite pays for
+its far more general prepare and its pager, and loses on scans and ranges,
+where it copies every row out of its log while sqlite reads its pages in
+place. In memory both are about the same, except for the full scans (0.08s
+against 0.61s). The files are bigger: 0.96 MB log plus 3.0 MB index against
+sqlite's 0.87 MB, as the index trees keep fixed size keys and leave the split
+pages half full.
+
 # The debugger and the REPL
 
 `p2 -d` starts an interactive loop which evaluates perl5 code with readline
@@ -558,3 +635,5 @@ From the TODOs in `AGENTS.md`, the README and the docs:
 - the ivar inline cache on ARM64, open ends of `--compile=c` (tailcalls,
   continuations),
 - OS threads, and the type checker and optimizer.
+- SQL: joins and subqueries in the B-tree engine, transactions, more of the
+  sqlite3 shell commands, SQL from potion code.
