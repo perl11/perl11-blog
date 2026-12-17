@@ -244,7 +244,9 @@ CPU time against `no unroll`, on an optimized build:
 | `qw` list, aliased `my $x` | −6% |
 | `$_` over a constant list | 0% |
 
-The **contiguous op layout**, `-Duseoplinear`, copies the ops of each sub,
+The **contiguous op layout**, `-Duseoplinear`, on the
+[feature/oplinear-2](https://github.com/perl11/cperl/tree/feature/oplinear-2)
+branch, copies the ops of each sub,
 format and the main program after compilation into one new slab, in execution
 order: the main path first, then the branches and code blocks, and the never
 executed ops last. The op structs and all pointers stay, so the pp functions, B,
@@ -265,8 +267,9 @@ of 11 runs, from the hardware counters:
 
 Larger programs get noticeably fewer data cache and TLB misses, but this does
 not show up in the cycles on a Zen+, and compiling costs 10-13% more. So it is
-off by default. It found an old core bug: a lone `:prototype(...)` attribute was
-freed during sub creation, and then used by the parser.
+not merged. It found an old core bug, which is fixed in master: a lone
+`:prototype(...)` attribute was freed during sub creation, and then used by the
+parser.
 
 Many old bugs of subs and signatures are fixed:
 
