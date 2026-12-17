@@ -218,6 +218,56 @@ holds the inlined sub, and otherwise does the original call, e.g. after Memoize,
 a redefinition or `local *name`. `no inline;` disables it lexically, `-Dk` shows
 the decisions.
 
+The op cloner is also used by the new **loop unroller**. Small `foreach` loops
+over constant ranges or lists, up to 8 iterations and 200 ops, are unrolled into
+straight-line copies of the body. When the loop variable is only read, it
+becomes a constant in each copy; otherwise each copy aliases its element. Each
+copy keeps fresh `my` variables and undoes `local` per iteration. Loops with
+`next`, `last`, `redo`, `goto`, labels, `continue` blocks, `eval`, closures,
+`state` vars, sort blocks, regexes, `tr` or `split` are not unrolled, and
+neither are range loops over `$_` or a modified loop variable, which got slower
+when unrolled, as every copy needs a fresh value where the loop reuses one. The
+original loop stays in the tree, never executed, so B::Deparse still prints it.
+`no unroll;` disables it lexically, `-Dk` shows the decisions. A sub called from
+an unrolled body can no longer leave the loop with `last` or `next`.
+
+CPU time against `no unroll`, on an optimized build:
+
+| loop | change |
+|---|---:|
+| 2 iterations, `$s += $i` | −60% |
+| 4 iterations, `$s += $a[$i]` | −57% |
+| 8 iterations, sum | −50% |
+| 3 iterations, 2 statements | −48% |
+| `qw` list, `$h{$x}++` | −47% |
+| `my $t` in the body | −23% |
+| `qw` list, aliased `my $x` | −6% |
+| `$_` over a constant list | 0% |
+
+The **contiguous op layout**, `-Duseoplinear`, copies the ops of each sub,
+format and the main program after compilation into one new slab, in execution
+order: the main path first, then the branches and code blocks, and the never
+executed ops last. The op structs and all pointers stay, so the pp functions, B,
+B::C, the jit and XS modules are unchanged; every link is relocated, and a
+verifier (`-Dk`) checks that nothing still points to an old op.
+`PERL_OP_LINEAR=0` turns it off at run time. Same binary with and without, median
+of 11 runs, from the hardware counters:
+
+| case | instructions | cycles | L1d misses | dTLB misses |
+|---|---:|---:|---:|---:|
+| loop, 3M iterations | 0% | 0% | +9% | ~ |
+| sub calls, fib(24) | 0% | +0.3% | −20% | ~ |
+| method calls | 0% | 0% | −1% | ~ |
+| regex, `s///`, `tr` | 0% | −0.2% | −1% | ~ |
+| Pod::Text of perlfunc.pod | +0.9% | −1.5% | −10% | −9% |
+| `perl -e1` | +0.3% | +1% | +1% | 0% |
+| `perl -c` of mktables | +13% | +10% | +14% | +2% |
+
+Larger programs get noticeably fewer data cache and TLB misses, but this does
+not show up in the cycles on a Zen+, and compiling costs 10-13% more. So it is
+off by default. It found an old core bug: a lone `:prototype(...)` attribute was
+freed during sub creation, and then used by the parser.
+
 Many old bugs of subs and signatures are fixed:
 
 * `goto &sub` into or between subs with signatures leaked the call depth, so
