@@ -26,8 +26,10 @@ single type, in all getters and setters.
 
 B::CC -O2 now has this analysis, `-ftype-infer`, as flow analysis on the perl
 optree, and with it *native arrays*: lexical arrays of numbers, which are
-compiled to plain C arrays of doubles. nbody got 3.3x faster than with the
-previous B::CC -O2, and 6.5-9.8x faster than perl.
+compiled to plain C arrays of doubles. It follows the sub calls, for the
+types of the arguments and return values, and it does not store dead
+values anymore. nbody got 23x faster than with the previous B::CC -O2, and
+is now 44-56x faster than perl.
 
 # Stalin's flow analysis
 
@@ -92,8 +94,8 @@ A lexical with only `{int}` is compiled as `int`, with `{int,num}` as `num`.
 	/* flow type $dt: {any} */
 ```
 
-`$dt` is a sub argument, `my $dt = $_[0];`. Sub calls are not followed yet,
-their arguments and results are `any`.
+`$dt` is a sub argument, `my $dt = $_[0];`. Within one sub nothing is known
+about it. See below how the calls are followed.
 
 ## `my $x;` is not undef
 
@@ -238,6 +240,71 @@ object with overloading. Before, this was:
 `$lex[const]` is now inlined with every -O level, not only for native
 arrays.
 
+# Following the calls
+
+Stalin's analysis is interprocedural: the type set of a parameter is the
+union of the types of this argument at all calls of the procedure, the type
+set of a call is the union of the types of all values the procedure returns.
+Scheme makes this easy, the callers of a procedure are known. In perl
+every sub can be called by its name, from anywhere, at any time.
+
+So B::CC needs the *closed* subs first, the subs whose callers are all
+known: only called by their name, `f(...)`, from the functions which may
+run. These are the main program, INIT and END blocks, the subs perl calls by
+itself (DESTROY, FETCH, ...), and everything called or referenced by them.
+A sub is not closed with a `\&f`, `&f;`, `goto &f`, `*f`, a reference taken
+in a BEGIN block, overloading in its package, or its name as a string
+constant or method name: `sort byname @list`, `$SIG{INT} = 'handler'`,
+`$obj->name`. And no sub at all is closed, if any of these functions has a
+string eval, a `require`, a `->can`, a dynamic method call, `%main::`, a
+`\&$name`, or a symbolic reference without `strict refs`. Two things are
+only assumed: no XS function calls a sub by a computed name, and no module
+keeps the name of a sub from a BEGIN block.
+
+Then the parameters, where the sub only copies its arguments:
+
+```perl
+sub advance { my $dt = $_[0]; ... }     # also my ($a, $b) = @_; and shift
+advance(0.01);
+my $e = energy();
+```
+
+The arguments are aliases of the values of the caller, so a sub which
+modifies `@_` or passes it on gets no types. And the other way round: until
+now every lexical passed to a sub was `any`, the sub could change it. A
+lexical passed to a closed sub which only reads its arguments keeps its
+type. The types of the arguments, of the return values and of the elements
+of the native arrays are inferred together, over all functions, until no
+set changes anymore.
+
+```c
+	/* closed sub advance({num}): {num} */
+	/* closed sub energy(): {num} */
+	/* flow type $dt: {num} => num */
+```
+
+# Dead stores
+
+For nbody the types of the calls gained nothing measurable. `$dt` was the
+last untyped lexical of `advance`, but one `SvNV` per call does not count.
+The profile showed where the time went: for every basic block and at the
+end of every sub B::CC wrote all its C variables back to their SVs, a
+`sv_setnv` for each op temporary and each typed lexical. Nobody reads them:
+
+* An op temporary is dead at the end of a basic block, if it is not on
+  the stack. Since 5.22 the temporaries were not even detected as such,
+  their pad name is not `&PL_sv_undef` anymore.
+* A lexical typed by `-ftype-infer` is not seen by anybody after the end of
+  its sub. Only the returned values are written back.
+* And its SV need not be introduced and cleared at the end of its scope,
+  `SAVECLEARSV`. It is assigned to before it is read. `my ($dx, $dy, ...);`
+  now compiles to nothing for the typed ones.
+
+No SSA conversion was needed for this, the liveness at the end of a basic
+block is enough. This made nbody 6-7x faster again. What is
+left in the profile of nbody is the C code of `advance` with 46%, and the
+perl sub call around it, `pp_entersub` and `pp_leavesub`, with 26%.
+
 # Benchmarks
 
 nbody 500000 and spectral-norm 1200, user CPU seconds, best of 3, on
@@ -250,25 +317,23 @@ lexicals, but without the native arrays, the inlined `$lex[const]` and
 
 | | perl | CC before | CC -O1 | CC -O2,-fno-type-infer | CC -O2 |
 |---|---|---|---|---|---|
-| cperl5.32.0-nt nbody | 4.81 | panic | 1.11 | 1.12 | **0.49** |
-| cperl5.32.0-nt spectral-norm | 4.66 | panic | 2.85 | 2.78 | **2.55** |
-| perl5.44.0-nt nbody | 3.62 | 1.86 | 1.75 | 1.71 | **0.56** |
-| perl5.44.0-nt spectral-norm | 4.09 | panic | 2.83 | 2.76 | **2.60** |
+| cperl5.32.0-nt nbody | 4.70 | panic | 1.03 | 1.04 | **0.084** |
+| cperl5.32.0-nt spectral-norm | 4.57 | panic | 2.59 | 2.57 | **2.08** |
+| perl5.44.0-nt nbody | 3.60 | 1.86 | 1.61 | 1.57 | **0.082** |
+| perl5.44.0-nt spectral-norm | 4.04 | panic | 2.58 | 2.59 | **2.01** |
 
-nbody with -O2 is 9.8x faster than interpreted cperl and 6.5x faster than
-interpreted perl 5.44, and 3.3x faster than the previous B::CC -O2. Most of
-it is `-ftype-infer` with the native arrays: 2.3x (cperl) and 3.1x (perl5)
-faster than `-O2,-fno-type-infer`. The rest is from the inlined `$lex[const]`
-and `sqrt`: the new -O2 without any inference, 1.71 seconds on perl5, is
-already faster than the previous -O2 with typed lexicals, 1.86 seconds.
+nbody with -O2 is 56x faster than interpreted cperl and 44x faster than
+interpreted perl 5.44, and 23x faster than the previous B::CC -O2. All of
+it needs `-ftype-infer`: -O2 is 12x (cperl) and 19x (perl5) faster than
+`-O2,-fno-type-infer`. With the native arrays alone, the first version of
+this post, it was 0.49 and 0.56 seconds. The dead stores made the rest.
 
-Interpreted, perl 5.44 is faster than cperl 5.32 on both. Compiled, cperl
-is faster on nbody, at every -O level. spectral-norm is about the same on
-both.
+Interpreted, perl 5.44 is faster than cperl 5.32 on both. Compiled with
+-O1, cperl is faster on nbody. With -O2 there is no perl left in the inner
+loop, and both are the same.
 
-spectral-norm gains less, 1.6-1.8x over perl. Its inner loop calls a sub,
-`eval_A($i, $_)`, through `pp_entersub`. Its arguments and its result are
-`any` until the analysis follows the calls.
+spectral-norm gains less, 2.0-2.2x over perl. Its inner loop calls a sub,
+`eval_A($i, $_)`, through `pp_entersub`, for every element of the matrix.
 
 # Bugs found on the way
 
@@ -288,16 +353,19 @@ generic `pp_iter` directly. It now calls the `op_ppaddr` of the op.
 
 # What's next
 
-Stalin goes much further. Its analysis follows the calls, with the type sets
-of the arguments and the results, and it clones a procedure called with
-different types (polyvariance). B::CC does not follow sub calls yet: `$dt`
-in `advance(0.01)` stays `any`. With the call graph the native arrays could
-also be extended to arrays with variable indices, with a bounds check, to
-`$#xs` and to arrays filled at run-time.
+Stalin goes much further. It clones a procedure called with different types
+(polyvariance), and it calls its procedures directly, as C functions with
+unboxed arguments. B::CC still calls a closed sub through `pp_entersub`,
+with its arguments as SVs on the perl stack. A direct C call of a closed
+sub with typed parameters is the next step, the 26% of nbody. The native
+arrays could also be extended to arrays with
+variable indices, with a bounds check, to `$#xs` and to arrays filled at
+run-time.
 
 The code is in the [flow-analysis
 branch](https://github.com/rurban/perl-compiler/tree/flow-analysis) of B::C,
-see `perldoc B::CC`, sections `flow_analysis` and `native_analysis`, and the
+see `perldoc B::CC`, sections `flow_analysis`, `native_analysis` and
+`ipo_analysis`, and the
 Stalin docs in
 [stalin/doc](https://codeberg.org/Bunny351/stalin/src/branch/master/doc),
 esp. [03-flow-analysis.md](https://codeberg.org/Bunny351/stalin/src/branch/master/doc/03-flow-analysis.md).
