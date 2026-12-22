@@ -27,9 +27,10 @@ single type, in all getters and setters.
 B::CC -O2 now has this analysis, `-ftype-infer`, as flow analysis on the perl
 optree, and with it *native arrays*: lexical arrays of numbers, which are
 compiled to plain C arrays of doubles. It follows the sub calls, for the
-types of the arguments and return values, and it does not store dead
-values anymore. nbody got 23x faster than with the previous B::CC -O2, and
-is now 44-56x faster than perl.
+types of the arguments and return values, it does not store dead values
+anymore, and it calls the subs which only compute numbers directly, as C
+functions. nbody got 43x faster than with the previous B::CC -O2, and is
+now 85-120x faster than perl.
 
 # Stalin's flow analysis
 
@@ -301,15 +302,87 @@ end of every sub B::CC wrote all its C variables back to their SVs, a
   now compiles to nothing for the typed ones.
 
 No SSA conversion was needed for this, the liveness at the end of a basic
-block is enough. This made nbody 6-7x faster again. What is
-left in the profile of nbody is the C code of `advance` with 46%, and the
+block is enough. This made nbody 6-7x faster again. What was then
+left in the profile of nbody was the C code of `advance` with 46%, and the
 perl sub call around it, `pp_entersub` and `pp_leavesub`, with 26%.
+
+# Direct calls
+
+Stalin calls its procedures as C functions with unboxed arguments. A closed
+sub can be called the same way, if it only computes numbers. Then it needs
+no perl stack, no `@_`, no sub context and no pad:
+
+```c
+static NV direct1_advance(pTHX_ NV a0)
+{
+	NV d1 = 0, d2 = 0, d3 = 0, d5 = 0, ..., t1 = 0, t2 = 0, ...;
+	COP * const oldcop = PL_curcop;
+	d1 = a0;
+	d5 = native1[0] - native1[1];
+	d6 = native2[0] - native2[1];
+	d7 = native3[0] - native3[1];
+	t1 = d5 * d5;
+	t2 = d6 * d6;
+	t3 = t1 + t2;
+	t4 = d7 * d7;
+	t5 = t3 + t4;
+	t6 = t5;
+	PL_curcop = (COP*)(OP*)&cop_list[140];
+	if (t6 < 0.0) Perl_croak(aTHX_ "Can't take %s of %" NVgf, "sqrt", t6);
+	d8 = Perl_sqrt(t6);
+	t7 = d8 * d8;
+	t8 = t7 * d8;
+	d9 = d1 / t8;
+	d2 = native7[0] * d9;
+	d3 = native7[1] * d9;
+	t9 = d5 * d3;
+	native4[0] = native4[0] - t9;
+	...
+	t155 = d1 * native6[4];
+	native3[4] = native3[4] + t155;
+	PL_curcop = oldcop;
+	return native3[4];
+}
+```
+
+and the loop in main, `advance(0.01) for 1 .. $n`, calls it as
+
+```c
+	(void)direct1_advance(aTHX_ (0.01));	/* advance */
+```
+
+This is a second, tiny code generator, from the optree to C expressions.
+It is only used for a closed sub
+
+* which is called with at least the arguments it reads, all numbers, never
+  with a list, and which returns a number,
+* whose lexicals all hold numbers, or are declared but not used,
+* which consists only of statements without a branch or loop, with
+  constants, lexicals, arguments, elements of native arrays, `+ - * /`,
+  `sqrt`, assignments, and calls of other such subs.
+
+All values are computed in the order of perl, into C temporaries, the
+lexicals and elements are read when they are used, as their aliases on the
+perl stack would be. The line number of the `sqrt` error is kept. And the
+caller must write back its lexicals before a call of a sub which may die:
+an `eval` which catches the error continues with their SVs.
+
+The sub is still compiled as every other sub too, for a call with other
+arguments, e.g. `advance($h{dt})`. The arguments of a direct call are
+numeric constants, typed lexicals, elements of native arrays, and
+`+ - * /` of them.
+
+All three subs of nbody are direct. gcc inlines `advance` into `pp_main`,
+which is 93% of the profile now, the rest is the iterator of the loop.
+This made nbody 2x faster again. spectral-norm does not gain, none of its
+subs is direct: the three multiply subs are called with lists, and `eval_A`
+is not found to be closed.
 
 # Benchmarks
 
-nbody 500000 and spectral-norm 1200, user CPU seconds, best of 3, on
-non-threaded cperl 5.32.0 and perl 5.44.0, compiled with `cc_harness`
-(gcc -O2), each run only with a load average below 2. Both are in B::C as
+nbody 500000 and spectral-norm 1200, user CPU seconds, on non-threaded
+cperl 5.32.0 and perl 5.44.0, compiled with `cc_harness` (gcc -O2), the
+best of several runs. Both are in B::C as
 `t/nbody.pl` and `t/spectralnorm.pl`, and are tested by `t/cc_bench.t`.
 "CC before" is -O2 of the previous version, with `-ftype-infer` for the
 lexicals, but without the native arrays, the inlined `$lex[const]` and
@@ -317,22 +390,28 @@ lexicals, but without the native arrays, the inlined `$lex[const]` and
 
 | | perl | CC before | CC -O1 | CC -O2,-fno-type-infer | CC -O2 |
 |---|---|---|---|---|---|
-| cperl5.32.0-nt nbody | 4.70 | panic | 1.03 | 1.04 | **0.084** |
-| cperl5.32.0-nt spectral-norm | 4.57 | panic | 2.59 | 2.57 | **2.08** |
-| perl5.44.0-nt nbody | 3.60 | 1.86 | 1.61 | 1.57 | **0.082** |
-| perl5.44.0-nt spectral-norm | 4.04 | panic | 2.58 | 2.59 | **2.01** |
+| cperl5.32.0-nt nbody | 4.82 | panic | 1.06 | 1.17 | **0.040** |
+| cperl5.32.0-nt spectral-norm | 5.09 | panic | 2.78 | 2.78 | **2.34** |
+| perl5.44.0-nt nbody | 3.66 | 1.86 | 1.61 | 1.65 | **0.043** |
+| perl5.44.0-nt spectral-norm | 4.91 | panic | 2.66 | 2.55 | **2.09** |
 
-nbody with -O2 is 56x faster than interpreted cperl and 44x faster than
-interpreted perl 5.44, and 23x faster than the previous B::CC -O2. All of
-it needs `-ftype-infer`: -O2 is 12x (cperl) and 19x (perl5) faster than
+perl5.44.0-nt is now built without LTO, as cperl, only its "CC before"
+column is still from the LTO build. The machine was not quiet, the same
+timing varied by 10-15% between the runs.
+
+nbody with -O2 is 120x faster than interpreted cperl and 85x faster than
+interpreted perl 5.44, and 43x faster than the previous B::CC -O2. All of
+it needs `-ftype-infer`: -O2 is 29x (cperl) and 38x (perl5) faster than
 `-O2,-fno-type-infer`. With the native arrays alone, the first version of
-this post, it was 0.49 and 0.56 seconds. The dead stores made the rest.
+this post, it was 0.49 and 0.56 seconds, without the dead stores 0.084 and
+0.082, and with the direct calls it is 0.040 and 0.043.
 
-Interpreted, perl 5.44 is faster than cperl 5.32 on both. Compiled with
--O1, cperl is faster on nbody. With -O2 there is no perl left in the inner
-loop, and both are the same.
+Interpreted, perl 5.44 is faster than cperl 5.32 on nbody. This is
+reported to be the fast path of `pp_multiply` for two NVs, which cperl
+skips. Compiled with -O1, cperl is faster on nbody. With -O2 there is no
+perl left in the inner loop, and both are the same.
 
-spectral-norm gains less, 2.0-2.2x over perl. Its inner loop calls a sub,
+spectral-norm gains less, 2.2-2.3x over perl. Its inner loop calls a sub,
 `eval_A($i, $_)`, through `pp_entersub`, for every element of the matrix.
 
 # Bugs found on the way
@@ -354,18 +433,16 @@ generic `pp_iter` directly. It now calls the `op_ppaddr` of the op.
 # What's next
 
 Stalin goes much further. It clones a procedure called with different types
-(polyvariance), and it calls its procedures directly, as C functions with
-unboxed arguments. B::CC still calls a closed sub through `pp_entersub`,
-with its arguments as SVs on the perl stack. A direct C call of a closed
-sub with typed parameters is the next step, the 26% of nbody. The native
-arrays could also be extended to arrays with
+(polyvariance), and all its procedures are C functions. The direct subs of
+B::CC have no branches, loops or integers yet. With them spectral-norm
+could follow nbody. The native arrays could also be extended to arrays with
 variable indices, with a bounds check, to `$#xs` and to arrays filled at
 run-time.
 
 The code is in the [flow-analysis
 branch](https://github.com/rurban/perl-compiler/tree/flow-analysis) of B::C,
-see `perldoc B::CC`, sections `flow_analysis`, `native_analysis` and
-`ipo_analysis`, and the
+see `perldoc B::CC`, sections `flow_analysis`, `native_analysis`,
+`ipo_analysis` and `direct_analysis`, and the
 Stalin docs in
 [stalin/doc](https://codeberg.org/Bunny351/stalin/src/branch/master/doc),
 esp. [03-flow-analysis.md](https://codeberg.org/Bunny351/stalin/src/branch/master/doc/03-flow-analysis.md).
