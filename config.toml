@@ -13,3 +13,7 @@ categories = [ "cperl", "rperl" ]
     googleAnalytics = "UA-92976825-1"
     smartToc = true
 
+
+# code blocks with a white background, the default monokai is dark
+[markup.highlight]
+    style = "github"
