@@ -29,8 +29,9 @@ optree, and with it *native arrays*: lexical arrays of numbers, which are
 compiled to plain C arrays of doubles. It follows the sub calls, for the
 types of the arguments and return values, it does not store dead values
 anymore, and it calls the subs which only compute numbers directly, as C
-functions. nbody got 43x faster than with the previous B::CC -O2, and is
-now 85-120x faster than perl.
+functions, also with integers, branches and loops. nbody got 47x faster
+than with the previous B::CC -O2, and is now 90-97x faster than perl,
+spectral-norm is 5.5x faster than perl.
 
 # Stalin's flow analysis
 
@@ -315,32 +316,30 @@ no perl stack, no `@_`, no sub context and no pad:
 ```c
 static NV direct1_advance(pTHX_ NV a0)
 {
-	NV d1 = 0, d2 = 0, d3 = 0, d5 = 0, ..., t1 = 0, t2 = 0, ...;
-	COP * const oldcop = PL_curcop;
+	NV d1 = 0, d2 = 0, d3 = 0, d5 = 0, ..., n1 = 0, n2 = 0, ...;
 	d1 = a0;
 	d5 = native1[0] - native1[1];
 	d6 = native2[0] - native2[1];
 	d7 = native3[0] - native3[1];
-	t1 = d5 * d5;
-	t2 = d6 * d6;
-	t3 = t1 + t2;
-	t4 = d7 * d7;
-	t5 = t3 + t4;
-	t6 = t5;
-	PL_curcop = (COP*)(OP*)&cop_list[140];
-	if (t6 < 0.0) Perl_croak(aTHX_ "Can't take %s of %" NVgf, "sqrt", t6);
-	d8 = Perl_sqrt(t6);
-	t7 = d8 * d8;
-	t8 = t7 * d8;
-	d9 = d1 / t8;
+	n1 = d5 * d5;
+	n2 = d6 * d6;
+	n3 = n1 + n2;
+	n4 = d7 * d7;
+	n5 = n3 + n4;
+	n6 = n5;
+	if (n6 < 0.0) { PL_curcop = (COP*)(OP*)&cop_list[140];
+	    Perl_croak(aTHX_ "Can't take %s of %" NVgf, "sqrt", n6); }
+	d8 = Perl_sqrt(n6);
+	n7 = d8 * d8;
+	n8 = n7 * d8;
+	d9 = d1 / n8;
 	d2 = native7[0] * d9;
 	d3 = native7[1] * d9;
-	t9 = d5 * d3;
-	native4[0] = native4[0] - t9;
+	n9 = d5 * d3;
+	native4[0] = native4[0] - n9;
 	...
-	t155 = d1 * native6[4];
-	native3[4] = native3[4] + t155;
-	PL_curcop = oldcop;
+	n155 = d1 * native6[4];
+	native3[4] = native3[4] + n155;
 	return native3[4];
 }
 ```
@@ -357,9 +356,9 @@ It is only used for a closed sub
 * which is called with at least the arguments it reads, all numbers, never
   with a list, and which returns a number,
 * whose lexicals all hold numbers, or are declared but not used,
-* which consists only of statements without a branch or loop, with
-  constants, lexicals, arguments, elements of native arrays, `+ - * /`,
-  `sqrt`, assignments, and calls of other such subs.
+* which computes only with constants, lexicals, arguments, elements of
+  native arrays, `+ - * /`, `sqrt`, assignments, and calls of other such
+  subs. In its first version without any branch or loop, see below.
 
 All values are computed in the order of perl, into C temporaries, the
 lexicals and elements are read when they are used, as their aliases on the
@@ -374,15 +373,146 @@ numeric constants, typed lexicals, elements of native arrays, and
 
 All three subs of nbody are direct. gcc inlines `advance` into `pp_main`,
 which is 93% of the profile now, the rest is the iterator of the loop.
-This made nbody 2x faster again. spectral-norm does not gain, none of its
-subs is direct: the three multiply subs are called with lists, and `eval_A`
-is not found to be closed.
+This made nbody 2x faster again. spectral-norm did not gain yet, none of
+its subs was direct: the three multiply subs are called with lists, and
+`eval_A` was not found to be closed.
+
+# Integers, branches and loops
+
+spectral-norm spends its time in two nested loops over the matrix, which
+call `eval_A` for every element:
+
+```perl
+sub eval_A {
+    use integer;
+    my $sum = $_[0] + $_[1];
+    my $div = ($sum**2 + $sum) / 2 + $_[0] + 1;
+    no integer;
+    1 / $div;
+}
+
+sub multiplyAv {
+    return map {
+        my ($i, $sum) = ($_);
+        $sum += eval_A($i, $_) * $_[$_] for 0 .. $#_;
+        $sum;
+    } 0 .. $#_;
+}
+```
+
+Three things kept `eval_A` from being a C function.
+
+**It was not closed.** A sub is closed if its refcount is the number of its
+known holders. `eval_A` had two more: The compiler saves the BEGIN blocks,
+and the BEGIN blocks of `use integer;` and `no integer;` hold a refcount of
+their outer sub, as `CvOUTSIDE`. They cannot call it by that, so they are
+counted now.
+
+**It computes integers.** The direct subs were all `NV`. Now an argument, a
+lexical or a return value with only `int` in its type set is an `IV`, and
+the ops of `use integer` are computed as their pp functions do, with
+unsigned C arithmetic for the overflow. `**` is not changed by `use
+integer`, and `pp_pow` has its own integer branch, which is exact where
+`pow()` is not. It is copied to a C helper. Also new are `%`, with the sign
+of perl and not of C, `++` and `--`, and the errors of perl with their line:
+`Illegal modulus zero`, the integer division by zero, and the range outside
+of the integers.
+
+**Its arguments had no type.** `$i` and `$_` were `any`. For `$i` the list
+assignment `my ($i, $sum) = ($_);` gets a rule: each lexical has the types
+of its value. `$#_` is an `int`. And `$_`? It is a global, every sub and
+every destructor may assign to it. But `for (0 .. $n)`, and `map` and `grep`
+over a range, set it to a new integer for each iteration. So the reads of
+`$_` at the begin of the body are an `int`: up to the first op which may
+run other code or assign to `$_`. Ops which only push a value, and the
+declarations `my $i = $_;` and `my ($i, $t) = ($_, 0);`, run no other
+code. As the `my $x;` rule above this needs a bit of flow, and it is enough
+here: both arguments of `eval_A($i, $_)` are read before the first call.
+Not with a `redo`, which enters the body again with the `$_` the body left.
+
+```c
+/* closed sub eval_A({int}, {int}): {num} */
+static NV direct1_eval_A(pTHX_ IV a0, IV a1)
+{
+	IV i1 = 0, d2 = 0, i2 = 0, i3 = 0, i4 = 0, i5 = 0, i6 = 0, d4 = 0;
+	NV n7 = 0;
+	i1 = (IV)((UV)a0 + (UV)a1);
+	d2 = i1;
+	i2 = direct_pow_iv(d2, 2);
+	i3 = (IV)((UV)i2 + (UV)d2);
+	i4 = (2 == -1 ? (IV)(0 - (UV)i3) : i3 / 2);
+	i5 = (IV)((UV)i4 + (UV)a0);
+	i6 = (IV)((UV)i5 + (UV)1);
+	d4 = i6;
+	n7 = ((NV)1) / ((NV)d4);
+	return n7;
+}
+```
+
+`$i` and `$_` are not C variables in `multiplyAv`, but their SVs hold an
+integer, so the call reads them without the perl stack:
+
+```c
+	ncall1 = direct1_eval_A(aTHX_ SvIV(PL_curpad[1]), SvIV(DEFSV));	/* eval_A */
+```
+
+This made spectral-norm 3x faster than with -O1. The loops themselves,
+`pp_iter` and `$_[$_]`, are still perl ops.
+
+Stalin's procedures have branches and loops, so the direct subs got them
+too, even if spectral-norm does not need them: the comparisons, `!`, `&&`,
+`||`, `?:`, `if`, `unless`, `elsif`, `else`, `while`, `until`, `for (;;)`,
+`for my $i ($from .. $to)`, `next`, `last` and `return`. They are compiled
+from the optree to structured C:
+
+```perl
+sub f1 { my $n = $_[0]; my $s = 0.5;
+  for (my $i = 0; $i < $n; $i++) {
+    next if $i == 3; last if $s > 100.0; $s += $i * 0.5;
+  }
+  $s }
+```
+
+```c
+static NV direct5_f1(pTHX_ IV a0)
+{
+	IV d1 = 0, d3 = 0;
+	NV d2 = 0, n4 = 0;
+	bool b1 = 0, b2 = 0, b3 = 0;
+	d1 = a0;
+	d2 = (0.5);
+	d3 = 0;
+	while (1) {
+		b1 = (d3 < d1);
+		if (!b1) break;
+		b2 = (d3 == 3);
+		if (b2) {
+			goto next1;
+		}
+		b3 = (d2 > (100.0));
+		if (b3) {
+			break;
+		}
+		n4 = ((NV)d3) * (0.5);
+		d2 = d2 + n4;
+		next1: ;
+		d3 = (IV)((UV)d3 + 1);
+	}
+	return d2;
+}
+```
+
+Not direct is a sub with a `do {} while`, a label, a `redo`, a call of
+itself, or with a logical op whose value is assigned to later in the same
+expression, as in `($c ? $x : $y) + ($x = 3)`: perl adds the new `$x`, the
+C temporary would hold the old one.
 
 # Benchmarks
 
 nbody 500000 and spectral-norm 1200, user CPU seconds, on non-threaded
-cperl 5.32.0 and perl 5.44.0, compiled with `cc_harness` (gcc -O2), the
-best of several runs. Both are in B::C as
+cperl 5.32.0 and perl 5.44.0, both built with LTO, compiled with
+`cc_harness` (gcc -O2), the best of 5 runs at a load average below 2.
+Both are in B::C as
 `t/nbody.pl` and `t/spectralnorm.pl`, and are tested by `t/cc_bench.t`.
 "CC before" is -O2 of the previous version, with `-ftype-infer` for the
 lexicals, but without the native arrays, the inlined `$lex[const]` and
@@ -390,29 +520,29 @@ lexicals, but without the native arrays, the inlined `$lex[const]` and
 
 | | perl | CC before | CC -O1 | CC -O2,-fno-type-infer | CC -O2 |
 |---|---|---|---|---|---|
-| cperl5.32.0-nt nbody | 4.82 | panic | 1.06 | 1.17 | **0.040** |
-| cperl5.32.0-nt spectral-norm | 5.09 | panic | 2.78 | 2.78 | **2.34** |
-| perl5.44.0-nt nbody | 3.66 | 1.86 | 1.61 | 1.65 | **0.043** |
-| perl5.44.0-nt spectral-norm | 4.91 | panic | 2.66 | 2.55 | **2.09** |
+| cperl5.32.0 nbody | 3.69 | panic | 1.09 | 1.06 | **0.038** |
+| cperl5.32.0 spectral-norm | 4.46 | panic | 2.54 | 2.49 | **0.80** |
+| perl5.44.0 nbody | 3.52 | 1.85 | 1.51 | 1.54 | **0.039** |
+| perl5.44.0 spectral-norm | 4.34 | panic | 2.44 | 2.47 | **0.80** |
 
-perl5.44.0-nt is now built without LTO, as cperl, only its "CC before"
-column is still from the LTO build. The machine was not quiet, the same
-timing varied by 10-15% between the runs.
-
-nbody with -O2 is 120x faster than interpreted cperl and 85x faster than
-interpreted perl 5.44, and 43x faster than the previous B::CC -O2. All of
-it needs `-ftype-infer`: -O2 is 29x (cperl) and 38x (perl5) faster than
+nbody with -O2 is 97x faster than interpreted cperl and 90x faster than
+interpreted perl 5.44, and 47x faster than the previous B::CC -O2. All of
+it needs `-ftype-infer`: -O2 is 28x (cperl) and 39x (perl5) faster than
 `-O2,-fno-type-infer`. With the native arrays alone, the first version of
 this post, it was 0.49 and 0.56 seconds, without the dead stores 0.084 and
-0.082, and with the direct calls it is 0.040 and 0.043.
+0.082, and with the direct calls it is 0.038 and 0.039.
 
-Interpreted, perl 5.44 is faster than cperl 5.32 on nbody. This is
-reported to be the fast path of `pp_multiply` for two NVs, which cperl
-skips. Compiled with -O1, cperl is faster on nbody. With -O2 there is no
-perl left in the inner loop, and both are the same.
+spectral-norm with -O2 is 5.6x faster than interpreted cperl, 5.4x faster
+than interpreted perl 5.44 and 3.1-3.2x faster than -O1 or
+`-O2,-fno-type-infer`. Before the direct call of `eval_A` -O2 needed 2.34
+and 2.09 seconds, with the former builds of both perls.
 
-spectral-norm gains less, 2.2-2.3x over perl. Its inner loop calls a sub,
-`eval_A($i, $_)`, through `pp_entersub`, for every element of the matrix.
+In the first runs interpreted cperl 5.32 was 30% slower than perl 5.44 on
+nbody, 4.82 to 3.66 seconds. With the overflow builtins of the compiler it
+skipped the fast path of `pp_add` and `pp_multiply` for two NVs, and
+converted them to integers and back. This is fixed in cperl now, both are
+within 5%. Compiled with -O1, cperl is faster on nbody. With -O2 there is
+no perl left in the inner loop, and both are the same.
 
 # Bugs found on the way
 
@@ -433,11 +563,12 @@ generic `pp_iter` directly. It now calls the `op_ppaddr` of the op.
 # What's next
 
 Stalin goes much further. It clones a procedure called with different types
-(polyvariance), and all its procedures are C functions. The direct subs of
-B::CC have no branches, loops or integers yet. With them spectral-norm
-could follow nbody. The native arrays could also be extended to arrays with
-variable indices, with a bounds check, to `$#xs` and to arrays filled at
-run-time.
+(polyvariance), and all its procedures are C functions, also the recursive
+ones. A direct sub of B::CC may not call itself yet. The loops of
+spectral-norm are still perl ops over `@_` and lists: the native arrays
+could be extended to arrays with variable indices, with a bounds check, to
+`$#xs` and to arrays filled at run-time, and a typed loop variable needs no
+SV.
 
 The code is in the [flow-analysis
 branch](https://github.com/rurban/perl-compiler/tree/flow-analysis) of B::C,
