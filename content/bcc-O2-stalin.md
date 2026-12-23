@@ -33,7 +33,7 @@ functions, also with integers, branches, loops and recursion, cloned for
 their argument types. The arrays may grow at run-time, also the ones of a
 sub, and a loop over a range is a C loop. nbody got 43x faster than with
 the previous B::CC -O2,
-and is now 83-90x faster than perl, spectral-norm is 5.4-5.8x faster than
+and is now 83-90x faster than perl, spectral-norm is 16-17x faster than
 perl.
 
 # Stalin's flow analysis
@@ -760,6 +760,60 @@ static IV direct1_sieve(pTHX_ NV a0)
 double too. Neither index is proven to be in `@flags`, `$n` is no `$#flags`,
 so both are checked.
 
+## Loops over `$_` and `@_`
+
+The inner loops of spectral-norm were left:
+
+```perl
+$sum += eval_A($i, $_) * $_[$_] for 0 .. $#_;
+```
+
+`$_` is a global. A sub called in the body, the `FETCH` of a tied
+argument, or a reference taken in the body may see it or change it, so
+it cannot be only an `IV` as the `$i` of `for my $i (...)`. So the loop
+keeps the context of perl, which saves and restores `$_`, and the SV of
+`$_`. But the range is in two C variables, and `pp_iter` is inlined: it
+sets the integer of the SV, or creates a new SV if anything else holds
+the old one, as perl does.
+
+`$_[$_]` was a `pp_multideref`, for which the result of `eval_A` had to
+be a new mortal SV on the perl stack. Now it is fetched inline, with all
+the cases of perl: a tied `@_`, an index beyond the end or from the end,
+`undef` or a reference as index, with their warnings. And the expression
+of a `for` statement modifier was split into two basic blocks at the
+`+=`, with both operands written to the perl stack in between: the old
+basic block analysis took the first kid of every list op as a jump
+target. The loop is now:
+
+```c
+	PUTBACK; PL_op = Perl_pp_enteriter(aTHX); SPAGAIN;
+	cx = &cxstack[cxstack_ix];
+	ncur1 = cx->blk_loop.state_u.lazyiv.cur;
+	nend1 = cx->blk_loop.state_u.lazyiv.end;
+  lab_iter:
+	if (ncur1 > nend1) goto lab_leaveloop;
+	cc_iter_defsv(aTHX_ ncur1);
+	if (ncur1 == IV_MAX) nend1 = IV_MIN; else ncur1++;
+	ncall1 = direct1_eval_A(aTHX_ SvIV(PL_curpad[1]), SvIV(DEFSV));	/* eval_A */
+	PL_op = (OP*)&unopaux_list[0];
+	argelem1 = cc_args_elem(aTHX_ cc_args_index(aTHX_ GvSVn(PL_defgv)));
+	rnv0 = SvNV(argelem1);
+	lnv0 = ncall1;	/* multiply */
+	d4_tmp = lnv0 * rnv0;
+	d2_sum = SvNV(PL_curpad[2]);
+	d2_sum = d2_sum + d4_tmp;
+	sv_setnv_mg(PL_curpad[2], d2_sum);
+	PP_UNSTACK;
+	goto lab_iter;
+  lab_leaveloop:
+	PL_op = (OP*)&binop_list[8];
+	PUTBACK; PL_op = Perl_pp_leaveloop(aTHX); SPAGAIN;
+```
+
+`$sum` is still an SV: it is `undef` before the loop, and returned as
+`undef` by the `map` without arguments. This made spectral-norm 3x
+faster, from 0.78 and 0.81 to 0.26 and 0.27 seconds.
+
 # Benchmarks
 
 nbody 500000 and spectral-norm 1200, user CPU seconds, on non-threaded
@@ -774,9 +828,9 @@ lexicals, but without the native arrays, the inlined `$lex[const]` and
 | | perl | CC before | CC -O1 | CC -O2,-fno-type-infer | CC -O2 |
 |---|---|---|---|---|---|
 | cperl5.32.0 nbody | 3.70 | panic | 1.07 | 1.08 | **0.041** |
-| cperl5.32.0 spectral-norm | 4.52 | panic | 2.57 | 2.65 | **0.78** |
+| cperl5.32.0 spectral-norm | 4.52 | panic | 2.57 | 2.65 | **0.26** |
 | perl5.44.0 nbody | 3.50 | 1.81 | 1.55 | 1.53 | **0.042** |
-| perl5.44.0 spectral-norm | 4.40 | panic | 2.48 | 2.54 | **0.81** |
+| perl5.44.0 spectral-norm | 4.40 | panic | 2.48 | 2.54 | **0.27** |
 
 nbody with -O2 is 90x faster than interpreted cperl and 83x faster than
 interpreted perl 5.44, and 43x faster than the previous B::CC -O2. All of
@@ -786,16 +840,16 @@ this post, it was 0.49 and 0.56 seconds, without the dead stores 0.084 and
 0.082, and with the direct calls it is 0.04. At 40 ms the timer is not
 exact anymore, ten runs in a row were between 0.039 and 0.062.
 
-spectral-norm with -O2 is 5.8x faster than interpreted cperl, 5.4x faster
-than interpreted perl 5.44 and 3.1-3.3x faster than -O1 or
+spectral-norm with -O2 is 17x faster than interpreted cperl, 16x faster
+than interpreted perl 5.44 and 9.2-9.9x faster than -O1 or
 `-O2,-fno-type-infer`. Before the direct call of `eval_A` -O2 needed 2.34
-and 2.09 seconds, with the former builds of both perls.
+and 2.09 seconds, with the former builds of both perls, with it 0.78 and
+0.81, and with the loops over `$_` and `@_` 0.26 and 0.27.
 
-Recursion, clones, growing arrays and C loops changed little for these
-two, measured before and after: nbody 0.038 to 0.041 and 0.042 to 0.042,
-spectral-norm 0.88 to 0.78 with cperl and 0.81 to 0.81 with perl 5.44.
-nbody is unrolled by hand to constant indices, for exactly the reason
-that `$a[$i]` was slow, and spectral-norm loops over `$_` and `@_`. So two
+Recursion, clones, growing arrays and C loops over a lexical changed
+little for these two: nbody is unrolled by hand to constant indices, for
+exactly the reason that `$a[$i]` was slow, and spectral-norm keeps its
+numbers in `@_`. So two
 small programs for the new parts, a recursive `fib` and a sieve, in the
 main program and as the sub above, called as `sieve($n)` with
 `my $n = $ARGV[0] + 0;`, with `fib 32` and `sieve 3000000`:
@@ -887,10 +941,9 @@ per op now.
 # What's next
 
 Stalin still goes further. Its analysis is over all types, B::CC only knows
-numbers: no strings, no hashes, no arrays of arrays. The loops of
-spectral-norm are still perl ops: they run over `$_` and `@_`, not over a
-lexical, and `map` returns a list. A loop over `$_` could be a C loop too,
-if nothing in its body can see `$_`. The lexical arrays of a closure are
+numbers: no strings, no hashes, no arrays of arrays. The arguments of
+spectral-norm are still SVs in `@_`, and its `map` returns a list of
+SVs. The lexical arrays of a closure are
 not native, and an array filled by `map` or from a list of unknown length
 is not either. And the types are still
 one set per lexical for the whole sub: with an SSA form a lexical which is
