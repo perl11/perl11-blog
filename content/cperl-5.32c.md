@@ -1,5 +1,5 @@
 +++
-date = "2026-12-16"
+date = "2026-12-17"
 title = "cperl 5.32c"
 tags = [ "cperl", "jit", "hash", "symtab" ]
 +++
