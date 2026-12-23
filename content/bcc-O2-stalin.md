@@ -29,9 +29,12 @@ optree, and with it *native arrays*: lexical arrays of numbers, which are
 compiled to plain C arrays of doubles. It follows the sub calls, for the
 types of the arguments and return values, it does not store dead values
 anymore, and it calls the subs which only compute numbers directly, as C
-functions, also with integers, branches and loops. nbody got 47x faster
-than with the previous B::CC -O2, and is now 90-97x faster than perl,
-spectral-norm is 5.5x faster than perl.
+functions, also with integers, branches, loops and recursion, cloned for
+their argument types. The arrays may grow at run-time, also the ones of a
+sub, and a loop over a range is a C loop. nbody got 43x faster than with
+the previous B::CC -O2,
+and is now 83-90x faster than perl, spectral-norm is 5.4-5.8x faster than
+perl.
 
 # Stalin's flow analysis
 
@@ -502,10 +505,260 @@ static NV direct5_f1(pTHX_ IV a0)
 }
 ```
 
-Not direct is a sub with a `do {} while`, a label, a `redo`, a call of
-itself, or with a logical op whose value is assigned to later in the same
-expression, as in `($c ? $x : $y) + ($x = 3)`: perl adds the new `$x`, the
-C temporary would hold the old one.
+Not direct is a sub with a `do {} while`, a label, a `redo`, or with a
+logical op whose value is assigned to later in the same expression, as in
+`($c ? $x : $y) + ($x = 3)`: perl adds the new `$x`, the C temporary would
+hold the old one.
+
+# Recursion and clones
+
+The first version of this post ended with a list of what Stalin does and
+B::CC did not. Most of it is done now.
+
+**Recursive subs.** A direct sub was compiled when all subs it calls were
+already direct, so it could never call itself. Now all candidates get their
+C prototype first, then their bodies are compiled, and a sub which calls a
+sub which failed is removed again, until nothing changes. `gcd` calls
+itself, `even` and `odd` call each other:
+
+```perl
+sub gcd { use integer; my $a = $_[0]; my $b = $_[1];
+          return $a if $b == 0; return gcd($b, $a % $b) }
+```
+
+```c
+static IV direct8_gcd(pTHX_ IV a0, IV a1)
+{
+	IV d2 = 0, d3 = 0, i2 = 0, i3 = 0;
+	bool b1 = 0;
+	d2 = a0;
+	d3 = a1;
+	b1 = (d3 == 0);
+	if (b1) {
+		return d2;
+	}
+	if (d3 == 0) { PL_curcop = (COP*)(OP*)&cop_list[17]; Perl_croak(aTHX_ "Illegal modulus zero"); }
+	i2 = (d3 == -1 ? 0 : d2 % d3);
+	i3 = direct8_gcd(aTHX_ d3, i2);
+	return i3;
+}
+```
+
+The recursion is on the C stack, but that is not new: B::CC always called
+the C function of a sub from the C function of its caller. A small sub
+overflows the default stack of 8 MB at about 130000 nested calls, as direct
+sub and with the previous version.
+
+**Clones.** Stalin clones a procedure which is called with different types,
+so that each clone is inferred with its own types (polyvariance). B::CC had
+one type set per argument for all calls of a sub. One `sq("7")` somewhere
+made the argument of `sq` a `{int,num,str}`, and no call of `sq` could use a
+C function. Now a closed sub has a *variant* for each combination of the C
+types `IV` and `NV` of the arguments of its calls with numbers. Each variant
+is inferred with the arguments of its own calls only, has its own return
+type, and is its own C function. A call with any other argument uses the
+sub compiled as before.
+
+```perl
+sub fib { my $n = $_[0]; return $n if $n < 2; return fib($n - 1) + fib($n - 2) }
+print fib(15), " ", fib("10"), "\n";
+```
+
+```c
+/* closed sub fib({int,num,str}): {int,num,str} */
+/* direct sub fib(IV): direct2_fib_IV() */
+/* direct sub fib(NV): direct3_fib_NV() */
+static NV direct2_fib_IV(pTHX_ IV a0)
+{
+	IV d1 = 0;
+	NV n2 = 0, n3 = 0, n4 = 0, n5 = 0, n6 = 0;
+	bool b1 = 0;
+	d1 = a0;
+	b1 = (d1 < 2);
+	if (b1) {
+		return ((NV)d1);
+	}
+	n2 = ((NV)d1) - ((NV)1);
+	n3 = direct3_fib_NV(aTHX_ n2);
+	n4 = ((NV)d1) - ((NV)2);
+	n5 = direct3_fib_NV(aTHX_ n4);
+	n6 = n3 + n5;
+	return n6;
+}
+```
+
+`fib(15)` calls the `IV` variant. `$n - 1` is a `num`, as B::CC computes
+`-` in doubles, so this one calls the `NV` variant, which calls itself.
+`fib("10")` calls the sub compiled as every other sub, and there
+`fib($n - 1)` is again a call of the `NV` variant: after the first call
+everything runs in C.
+
+It is a small polyvariance. Stalin splits on all abstract types, here are
+only the two C types a direct sub can have.
+
+# Arrays which grow
+
+The native arrays were static: set in a BEGIN block, and only accessed with
+constant indices. That is what the hand-unrolled nbody needs, and not much
+else. Now a lexical array of the main program may be empty at
+compile-time and filled at run-time, by `push`, `@xs = ($x, $y)` and
+`@xs = (0) x $n`, and it may be accessed with any index, `$xs[$i]`,
+`$xs[$_]`, `$xs[$i + 1]`, by `$#xs` and by its size. Such an array is
+allocated and extended at run-time. It is still only native if all values
+stored into it, anywhere in the program, are `int` or `num`.
+
+With a variable index the question is the bounds check. Stalin proves
+it away where it can, and so does B::CC for the usual loop:
+
+```perl
+for my $j (0 .. $#xs) { $sum += $xs[$j] }
+```
+
+`$j` is only read in the loop, it starts at a number which is not negative
+and ends at `$#xs`, and `@xs` is never assigned to again, so it cannot
+shrink. The element is read without a check. And the loop itself is a C
+loop now: for a range perl creates a new SV for each integer and aliases
+the loop variable to it. A `for my $i ($from .. $to)` whose variable is
+only read and not captured is compiled with `$i` as `IV`, in the context
+of a `while` loop, for `next`, `last` and `redo` (the labels renamed):
+
+```c
+	nix8 = native1_n - 1;
+	nend1 = nix8;
+	ncur1 = 0;
+	PUTBACK; (void)PL_ppaddr[OP_ENTERLOOP](aTHX); SPAGAIN;
+  lab_iter:
+	if (ncur1 > nend1) goto lab_leaveloop;
+	i8_j = ncur1;
+	if (ncur1 == IV_MAX) nend1 = IV_MIN; else ncur1++;
+	nix9 = i8_j;
+	d5_sum = d5_sum + native1[nix9];
+	goto lab_iter;
+```
+
+Any other index is checked as perl does it. A negative index counts from
+the end, a read outside of the array is undef, and a store extends the
+array:
+
+```perl
+$zs[$i] = $ys[$i] + 1;
+```
+
+```c
+	nix10 = i4_i;
+	if (nix10 < 0) nix10 += native2_n;
+	nok10 = nix10 >= 0 && nix10 < native2_n;
+	rnv0 = 1;
+	lnv0 = (nok10 ? (NV)native2[nix10] : 0.0);	/* add */
+	d12_tmp = lnv0 + rnv0;
+	nix11 = i4_i;
+	if (nix11 < 0) { nix11 += native3_n; if (nix11 < 0) DIE(aTHX_ PL_no_aelem, (int)(nix11 - native3_n)); }
+	if (nix11 >= native3_n) native_grow_nv(aTHX_ &native3, &native3_u, &native3_n, &native3_max, nix11 + 1);
+	native3_u[nix11] = 0;
+	native3[nix11] = (NV)(d12_tmp);
+```
+
+`native3_u` is the price of such a store. `$zs[$i] = 1` with `$i` beyond
+the end creates the elements between, and in perl they are undef, not 0.
+An array with a store which is not proven to be in the array has a map of
+its undefined elements, which every load checks. `defined $zs[0]` is still
+false then, and `$zs[0] + 1` is 1.
+
+## The arrays of a sub
+
+All this was for the lexical arrays of the main program, which exist once.
+`my @flags` in a sub is a new array for each call, with a recursive sub
+several of them at the same time, and in a loop body a new one for each
+iteration. A static C array cannot do that.
+
+So the array of a sub is local to the C function of the sub. Its elements
+are the buffer of an SV, which the declaration creates and registers with
+`SAVEFREESV`: it is freed at the end of the scope of the declaration,
+exactly where perl clears the lexical, also when the sub dies. The size is
+the `SvIVX` of this SV, so that all of its state is in memory and the only
+C variable is the pointer to the SV: a `die` which is caught by an `eval`
+in the sub comes back by `longjmp`, and C variables changed since the
+`setjmp` would be lost. No closure may capture such an array, it may not
+be used in a sort block, which B::CC compiles to its own C function, and
+`my @a if $x;` is not a declaration which is always run.
+
+A direct sub may have such arrays too, with `push` and the list
+assignments. It enters a scope and leaves it with each `return`. The sieve
+as a sub is one C function now:
+
+```perl
+sub sieve {
+  my $n = $_[0];
+  my $count = 0;
+  my @flags = (1) x ($n + 1);
+  for my $i (2 .. $n) {
+    next unless $flags[$i];
+    for (my $k = $i + $i; $k <= $n; $k += $i) { $flags[$k] = 0 }
+    $count++;
+  }
+  $count;
+}
+```
+
+```c
+#define native1 ((IV*)SvPVX(native1_sv))
+#define native1_n SvIVX(native1_sv)
+#define native1_u SvPVX(native1_usv)
+
+static IV direct1_sieve(pTHX_ NV a0)
+{
+	IV d2 = 0, i1 = 0, i2 = 0, i4 = 0, i5 = 0, d7 = 0, i6 = 0, i10 = 0, i11 = 0;
+	NV d1 = 0, n3 = 0, n8 = 0, d10 = 0;
+	bool b7 = 0, b9 = 0;
+	SV *native1_sv = 0, *native1_usv = 0;
+	ENTER;
+	d1 = a0;
+	d2 = 0;
+	i1 = 1;
+	n3 = d1 + ((NV)1);
+	i2 = I_V(n3);
+	if (native1_sv) SvIV_set(native1_sv, 0); else native1_sv = cc_native_new(aTHX_ 8 * sizeof(IV));
+	if (!native1_usv) native1_usv = cc_native_new(aTHX_ 8);
+	native1_n = 0;
+	cc_native_grow(aTHX_ native1_sv, native1_usv, i2, sizeof(IV));
+	for (i2 = 0; i2 < native1_n; i2++) native1[i2] = i1;
+	if (native1_n > 0) Zero(native1_u, native1_n, char);
+	if (!(d1 > (NV)IV_MIN && d1 < (NV)(IV_MAX / 2 + 1) * 2.0)) { PL_curcop = (COP*)(OP*)&cop_list[5]; Perl_croak(aTHX_ "Range iterator outside integer range"); }
+	i4 = 2;
+	i5 = I_V(d1);
+	while (i4 <= i5) {
+		d7 = i4;
+		if (i4 == IV_MAX) i5 = IV_MIN; else i4++;
+		i6 = d7;
+		if (i6 < 0) i6 += native1_n;
+		b7 = (i6 >= 0 && i6 < native1_n);
+		if (!((b7 ? native1[i6] : 0) != 0)) {
+			continue;
+		}
+		n8 = ((NV)d7) + ((NV)d7);
+		d10 = n8;
+		while (1) {
+			b9 = (d10 <= d1);
+			if (!b9) break;
+			i10 = I_V(d10);
+			if (i10 < 0) i10 += native1_n;
+			if (i10 < 0) { PL_curcop = (COP*)(OP*)&cop_list[7]; Perl_croak(aTHX_ PL_no_aelem, (int)(i10 - native1_n)); }
+			if (i10 >= native1_n) cc_native_grow(aTHX_ native1_sv, native1_usv, i10 + 1, sizeof(IV));
+			native1_u[i10] = 0;
+			native1[i10] = 0;
+			d10 = d10 + ((NV)d7);
+		}
+		d2 = (IV)((UV)d2 + 1);
+	}
+	i11 = d2;
+	LEAVE;
+	return i11;
+}
+```
+
+`$n` is a `num` here, the sub is called with `$ARGV[0] + 0`, so `$k` is a
+double too. Neither index is proven to be in `@flags`, `$n` is no `$#flags`,
+so both are checked.
 
 # Benchmarks
 
@@ -520,22 +773,81 @@ lexicals, but without the native arrays, the inlined `$lex[const]` and
 
 | | perl | CC before | CC -O1 | CC -O2,-fno-type-infer | CC -O2 |
 |---|---|---|---|---|---|
-| cperl5.32.0 nbody | 3.69 | panic | 1.09 | 1.06 | **0.038** |
-| cperl5.32.0 spectral-norm | 4.46 | panic | 2.54 | 2.49 | **0.80** |
-| perl5.44.0 nbody | 3.52 | 1.85 | 1.51 | 1.54 | **0.039** |
-| perl5.44.0 spectral-norm | 4.34 | panic | 2.44 | 2.47 | **0.80** |
+| cperl5.32.0 nbody | 3.70 | panic | 1.07 | 1.08 | **0.041** |
+| cperl5.32.0 spectral-norm | 4.52 | panic | 2.57 | 2.65 | **0.78** |
+| perl5.44.0 nbody | 3.50 | 1.81 | 1.55 | 1.53 | **0.042** |
+| perl5.44.0 spectral-norm | 4.40 | panic | 2.48 | 2.54 | **0.81** |
 
-nbody with -O2 is 97x faster than interpreted cperl and 90x faster than
-interpreted perl 5.44, and 47x faster than the previous B::CC -O2. All of
-it needs `-ftype-infer`: -O2 is 28x (cperl) and 39x (perl5) faster than
+nbody with -O2 is 90x faster than interpreted cperl and 83x faster than
+interpreted perl 5.44, and 43x faster than the previous B::CC -O2. All of
+it needs `-ftype-infer`: -O2 is 26x (cperl) and 36x (perl5) faster than
 `-O2,-fno-type-infer`. With the native arrays alone, the first version of
 this post, it was 0.49 and 0.56 seconds, without the dead stores 0.084 and
-0.082, and with the direct calls it is 0.038 and 0.039.
+0.082, and with the direct calls it is 0.04. At 40 ms the timer is not
+exact anymore, ten runs in a row were between 0.039 and 0.062.
 
-spectral-norm with -O2 is 5.6x faster than interpreted cperl, 5.4x faster
-than interpreted perl 5.44 and 3.1-3.2x faster than -O1 or
+spectral-norm with -O2 is 5.8x faster than interpreted cperl, 5.4x faster
+than interpreted perl 5.44 and 3.1-3.3x faster than -O1 or
 `-O2,-fno-type-infer`. Before the direct call of `eval_A` -O2 needed 2.34
 and 2.09 seconds, with the former builds of both perls.
+
+Recursion, clones, growing arrays and C loops changed little for these
+two, measured before and after: nbody 0.038 to 0.041 and 0.042 to 0.042,
+spectral-norm 0.88 to 0.78 with cperl and 0.81 to 0.81 with perl 5.44.
+nbody is unrolled by hand to constant indices, for exactly the reason
+that `$a[$i]` was slow, and spectral-norm loops over `$_` and `@_`. So two
+small programs for the new parts, a recursive `fib` and a sieve, in the
+main program and as the sub above, called as `sieve($n)` with
+`my $n = $ARGV[0] + 0;`, with `fib 32` and `sieve 3000000`:
+
+```perl
+sub fib { my $n = $_[0]; return $n if $n < 2; return fib($n - 1) + fib($n - 2) }
+print fib(@ARGV ? $ARGV[0] : 20), "\n";
+```
+
+```perl
+my $n = @ARGV ? $ARGV[0] + 0 : 1000;
+my $count = 0;
+my @flags = (1) x ($n + 1);
+for my $i (2 .. $n) {
+  next unless $flags[$i];
+  for (my $k = $i + $i; $k <= $n; $k += $i) { $flags[$k] = 0 }
+  $count++;
+}
+print "$count\n";
+```
+
+| | perl | CC -O2 previous | CC -O2 |
+|---|---|---|---|
+| cperl5.32.0 fib | 1.24 | 1.07 | **0.005** |
+| cperl5.32.0 sieve | 1.61 | 1.17 | **0.19** |
+| cperl5.32.0 sieve as sub | 1.34 | 1.11 | **0.096** |
+| perl5.44.0 fib | 1.26 | 0.89 | **0.005** |
+| perl5.44.0 sieve | 1.46 | 1.13 | **0.19** |
+| perl5.44.0 sieve as sub | 1.47 | 1.16 | **0.11** |
+
+The 0.005 seconds of `fib 32` are mostly the start of the program.
+`fib 40`, with 331 million calls, takes about 0.28 seconds. The sieve in
+the main program is 7.6-8.5x faster than perl, as a sub, the C function
+above, 13-14x. In the main program its inner loop is the C-style `for`,
+with `@flags` as `IV` array, and one `PP_UNSTACK` per iteration is all
+that is left of perl (the labels renamed):
+
+```c
+  lab_cond:
+	rnv0 = d1_n; lnv0 = d12_k;	/* le */
+	b0 = lnv0 <= rnv0;
+	if (!b0) { PUSHs((SV*)(b0 ? &PL_sv_yes : &PL_sv_no)); goto lab_leaveloop;}
+	i12_k = d12_k;
+	nix6 = i12_k;
+	if (nix6 < 0) { nix6 += native1_n; if (nix6 < 0) DIE(aTHX_ PL_no_aelem, (int)(nix6 - native1_n)); }
+	if (nix6 >= native1_n) native_grow_iv(aTHX_ &native1, &native1_u, &native1_n, &native1_max, nix6 + 1);
+	native1_u[nix6] = 0;
+	native1[nix6] = (IV)(0);
+	d12_k = d12_k + i9_i;
+	PP_UNSTACK;
+	goto lab_cond;
+```
 
 In the first runs interpreted cperl 5.32 was 30% slower than perl 5.44 on
 nbody, 4.82 to 3.66 seconds. With the overflow builtins of the compiler it
@@ -560,15 +872,29 @@ cperl specializes the `iter` op at run-time to the iterator of the loop type,
 `iter_lazyiv`, by changing its `op_ppaddr` in `enteriter`. B::CC called the
 generic `pp_iter` directly. It now calls the `op_ppaddr` of the op.
 
+The direct calls had a bug of their own, which neither benchmark showed.
+`my $i = 3; print sq($i);` printed 0: the 3 was still in the C variable of
+the untyped `$i`, and the call read the SV. The test for the clones found
+it.
+
+And a sieve found the next one, in the new code. After a `?:` B::CC compiles
+the ops which follow once for each branch, up to the next jump target. A
+C loop after `my $n = @ARGV ? shift : 1000;` was declared twice, and an
+element could be stored with the index variable of the other copy. The C
+variables of an op which are used across basic blocks have one fixed name
+per op now.
+
 # What's next
 
-Stalin goes much further. It clones a procedure called with different types
-(polyvariance), and all its procedures are C functions, also the recursive
-ones. A direct sub of B::CC may not call itself yet. The loops of
-spectral-norm are still perl ops over `@_` and lists: the native arrays
-could be extended to arrays with variable indices, with a bounds check, to
-`$#xs` and to arrays filled at run-time, and a typed loop variable needs no
-SV.
+Stalin still goes further. Its analysis is over all types, B::CC only knows
+numbers: no strings, no hashes, no arrays of arrays. The loops of
+spectral-norm are still perl ops: they run over `$_` and `@_`, not over a
+lexical, and `map` returns a list. A loop over `$_` could be a C loop too,
+if nothing in its body can see `$_`. The lexical arrays of a closure are
+not native, and an array filled by `map` or from a list of unknown length
+is not either. And the types are still
+one set per lexical for the whole sub: with an SSA form a lexical which is
+first a string and then a number would be two variables with two types.
 
 The code is in the [flow-analysis
 branch](https://github.com/rurban/perl-compiler/tree/flow-analysis) of B::C,
