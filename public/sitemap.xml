@@ -27,13 +27,16 @@
     <lastmod>2026-12-21T00:00:00+00:00</lastmod>
   </url><url>
     <loc>https://perl11.github.io/blog/cperl-5.32c.html</loc>
-    <lastmod>2026-12-16T00:00:00+00:00</lastmod>
+    <lastmod>2026-12-17T00:00:00+00:00</lastmod>
   </url><url>
     <loc>https://perl11.github.io/blog/tags/hash.html</loc>
-    <lastmod>2026-12-16T00:00:00+00:00</lastmod>
+    <lastmod>2026-12-17T00:00:00+00:00</lastmod>
   </url><url>
     <loc>https://perl11.github.io/blog/tags/jit.html</loc>
-    <lastmod>2026-12-16T00:00:00+00:00</lastmod>
+    <lastmod>2026-12-17T00:00:00+00:00</lastmod>
+  </url><url>
+    <loc>https://perl11.github.io/blog/tags/symtab.html</loc>
+    <lastmod>2026-12-17T00:00:00+00:00</lastmod>
   </url><url>
     <loc>https://perl11.github.io/blog/tags/p2.html</loc>
     <lastmod>2026-12-16T00:00:00+00:00</lastmod>
@@ -45,9 +48,6 @@
     <lastmod>2026-12-16T00:00:00+00:00</lastmod>
   </url><url>
     <loc>https://perl11.github.io/blog/tags/potion.html</loc>
-    <lastmod>2026-12-16T00:00:00+00:00</lastmod>
-  </url><url>
-    <loc>https://perl11.github.io/blog/tags/symtab.html</loc>
     <lastmod>2026-12-16T00:00:00+00:00</lastmod>
   </url><url>
     <loc>https://perl11.github.io/blog/bolt.html</loc>

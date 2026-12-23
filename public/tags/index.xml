@@ -53,15 +53,22 @@
 			<item>
 				<title>Hash</title>
 				<link>https://perl11.github.io/blog/tags/hash.html</link>
-				<pubDate>Wed, 16 Dec 2026 00:00:00 +0000</pubDate>
+				<pubDate>Thu, 17 Dec 2026 00:00:00 +0000</pubDate>
 				<guid>https://perl11.github.io/blog/tags/hash.html</guid>
 				<description></description>
 			</item>
 			<item>
 				<title>Jit</title>
 				<link>https://perl11.github.io/blog/tags/jit.html</link>
-				<pubDate>Wed, 16 Dec 2026 00:00:00 +0000</pubDate>
+				<pubDate>Thu, 17 Dec 2026 00:00:00 +0000</pubDate>
 				<guid>https://perl11.github.io/blog/tags/jit.html</guid>
+				<description></description>
+			</item>
+			<item>
+				<title>Symtab</title>
+				<link>https://perl11.github.io/blog/tags/symtab.html</link>
+				<pubDate>Thu, 17 Dec 2026 00:00:00 +0000</pubDate>
+				<guid>https://perl11.github.io/blog/tags/symtab.html</guid>
 				<description></description>
 			</item>
 			<item>
@@ -83,13 +90,6 @@
 				<link>https://perl11.github.io/blog/tags/potion.html</link>
 				<pubDate>Wed, 16 Dec 2026 00:00:00 +0000</pubDate>
 				<guid>https://perl11.github.io/blog/tags/potion.html</guid>
-				<description></description>
-			</item>
-			<item>
-				<title>Symtab</title>
-				<link>https://perl11.github.io/blog/tags/symtab.html</link>
-				<pubDate>Wed, 16 Dec 2026 00:00:00 +0000</pubDate>
-				<guid>https://perl11.github.io/blog/tags/symtab.html</guid>
 				<description></description>
 			</item>
 			<item>
