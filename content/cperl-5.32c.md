@@ -1,5 +1,5 @@
 +++
-date = "2026-12-17"
+date = "2026-12-23"
 title = "cperl 5.32c"
 tags = [ "cperl", "jit", "hash", "symtab" ]
 +++
@@ -200,7 +200,45 @@ natively too.
     my int $sum = 0;
     $sum += $a[$_] for 0..$#a;
 
-Native `str` is not done yet.
+**Native str**: `my str` lexicals use native str ops now: `eq`, `ne`, `lt`,
+`gt`, `le`, `ge`, `cmp`, `length`, `ord`, the rvalue `substr`, `index` and
+`rindex`, with `str` and native `int` arguments. A raw `str` is the string SV
+itself, so these ops skip the checks for magic, overloading, references and
+numbers, and their int results feed the native int ops directly. Assigning to
+a `str` stringifies the value: `undef` becomes the empty string, a reference
+warns.
+
+    my str $s = "the quick brown fox ...";
+    for my int $i (0 .. length($s) - 1) {
+        $n++ if substr($s, $i, 1) eq "o";
+    }
+
+User-space instructions per iteration on an optimized build, against the same
+code when `my str` was still a boxed `Str`:
+
+|                                   | before | my str |        |
+|-----------------------------------|-------:|-------:|-------:|
+| `substr`/`eq` loop over 176 chars | 102402 |  80347 | -21.5% |
+| `eq`, `ne`, `lt`, `index`, `length` |   1443 |   1168 | -19.1% |
+| `my str $u = $s; .=; "<$u>"`      |   1223 |   1192 |  -2.5% |
+
+Code without `str` lexicals runs the same instructions as before.
+
+**Type origins** ([#415](https://github.com/perl11/cperl/issues/415)): every
+type now knows where it came from: *declared* by the user, *inferred* by the
+compiler, or a *hint*, observed at run-time and only used behind a guard which
+falls back to the generic code. An inferred type is not treated as a promise
+anymore. Passing an untyped variable, which was assigned from `Class->new`, to
+a `Str` parameter now warns "should be Str (not inferred Class)" instead of
+dying at compile-time, because the variable may hold something else by then.
+The first hint is a polymorphic inline cache for multi subs, see below.
+
+**The float fast path** ([#469](https://github.com/perl11/cperl/issues/469)):
+this one is for untyped code. `+` and `*` on two non-integer floating point
+numbers first tried to convert both arguments to integers, on every call,
+which perl5 skips. perl 5.44 was faster than cperl on the nbody benchmark
+because of that. With perl5's fast path back, float heavy code is up to 27%
+faster.
 
 # Subs, the inliner and the op cloner
 
@@ -271,6 +309,38 @@ not merged. It found an old core bug, which is fixed in master: a lone
 `:prototype(...)` attribute was freed during sub creation, and then used by the
 parser.
 
+**Op pointer compression** ([#440](https://github.com/perl11/cperl/issues/440)),
+on the [feature/op-compress](https://github.com/perl11/cperl/tree/feature/op-compress)
+branch, is the other op layout experiment. An op is mostly pointers to other
+ops, which are almost always nearby in the same slab. So the links (`op_next`,
+`op_sibparent`, `op_first`, `op_last`, `op_other`, the loop targets) are stored
+as 16-bit offsets relative to the op, scaled by the op alignment, with an
+escape table for the rare far or unslabbed target. 8-bit offsets need too many
+escapes. This saves 27% of the measured optree struct bytes. All the links go
+through accessor macros now, `OpNEXT(o)` and `OpNEXT_set(o, p)`, which expand
+to the plain field in a normal build.
+
+But decoding `op_next` in the run loop is not free. In a second variant the
+run-time links `op_next` and `op_other` stay absolute pointers, and only the
+tree links are relative. Instructions against master (`-O2 -flto`, cachegrind):
+
+| workload | all links relative | `op_next`, `op_other` absolute |
+|---|---:|---:|
+| fib | +7.9% | 0% |
+| loop | +16.2% | 0% |
+| hash | +7.3% | 0% |
+| method calls | +5.0% | 0% |
+| sort | +9.9% | 0% |
+| Pod::Text | +4.2% | −0.3% |
+| `perl -c` of mktables | +2.7% | +1.6% |
+
+With absolute run-time links the interpreter runs the very same instructions
+as master, the +5-16% were only the decoding. But then `BASEOP` and `LOGOP`
+are 8 bytes larger again, and most of the memory win is gone: the peak RSS was
+even 2-6% higher on the small workloads. So neither variant is worth merging,
+and it stays an experiment. The accessor macros are the useful part, for the
+next layout idea.
+
 Many old bugs of subs and signatures are fixed:
 
 * `goto &sub` into or between subs with signatures leaked the call depth, so
@@ -307,6 +377,40 @@ Many old bugs of subs and signatures are fixed:
         extern sub memset(Point $p, int $c, size_t $n) :ptr;
         my $p = Point->new(1, 2);
         memset($p, 0, ffi::sizeof("Point")); # $p->x == 0
+
+* **Multi dispatch** ([#16](https://github.com/perl11/cperl/issues/16)):
+  `multi` subs and methods dispatch on their argument types now. A generated
+  dispatcher selects the best candidate, left to right without backtracking:
+  exact type, subclass via the C3 mro, near coretypes (`Int` for `Num`), an
+  object with a `""` overload for `Str`, then `Scalar`, `Mu` and untyped.
+  Multi methods merge the candidates along the mro of the invocant, so a
+  subclass can add candidates to an inherited multi method, and roles compose
+  theirs into the class.
+
+        multi sub area (Int $side)        { $side * $side }
+        multi sub area (Num $r)           { 3.14159 * $r * $r }
+        multi sub area (Int $w, Int $h)   { $w * $h }
+
+  Calls with declared argument types are bound to their candidate at
+  compile-time. The others get the inline cache mentioned above: up to 4
+  different argument types per call site skip the dispatcher.
+* **Method combinations** ([#98](https://github.com/perl11/cperl/issues/98)):
+  `:before`, `:after` and `:around` methods in classes and roles, the standard
+  method combination of CLOS, without the Moose syntax. Around methods wrap the
+  call, most specific first, each calling the next with `next::method`. Then
+  the before methods run, most specific first, the primary method, and the
+  after methods, least specific first. They also work around the selected
+  candidate of a multi method. Only methods with combinations pay for it,
+  plain method calls are as fast as before.
+
+        class Account {
+          has $balance = 0;
+          method deposit ($amount) { $balance += $amount }
+          method deposit ($amount) :before {
+            die "negative amount\n" if $amount < 0;
+          }
+          method deposit ($amount) :after { $self->log("deposit $amount") }
+        }
 
 * `Mu::new` stored its arguments as aliases into the new object and shared the
   field defaults between all objects of a class; each object gets its own
@@ -454,10 +558,20 @@ belongs elsewhere. Among them:
 * the public headers are `-Wconversion` clean
   ([#203](https://github.com/perl11/cperl/issues/203)).
 
-The Coro patches for cperl (SLF calls via `enterxssub`, and the 5.24+ cancel
-crash [#365](https://github.com/perl11/cperl/issues/365)) are in
-[rurban/distroprefs](https://github.com/rurban/distroprefs), so `cpan Coro`
-just works if you installed my distroprefs.
+**CPAN.** I smoked the CPAN river, the most depended-on distributions, with
+cperl 5.32. The failures were either real cperl bugs, which got tickets and
+fixes in core (about 40, [#442](https://github.com/perl11/cperl/issues/442)
+to [#483](https://github.com/perl11/cperl/issues/483)), or modules which
+depend on perl5 internals or on things cperl is deliberately strict about:
+hash pairs, names, the `'` package separator, no delete while iterating with
+`each`, read-only `@ISA` after `base.pm`, the signature ops. Those got patches:
+137 new patches and 115 new prefs files in
+[rurban/distroprefs](https://github.com/rurban/distroprefs) this month, with
+51 older prefs updated or limited to the versions they still apply to. It has
+454 patches for 333 distributions now, from Moose, Mojolicious, Catalyst and
+Dancer to Object::Pad, Future::AsyncAwait, Devel::Cover, Devel::NYTProf and
+Sereal. They are on CPAN under `RURBAN/patches`, and the prefs are shipped with
+cperl, so `cpan Coro` or `cpan Object::Pad` just work.
 
 # CI
 
@@ -469,7 +583,6 @@ in a lockfile.
 # What's next
 
 * a tracing jit with type-specialized ops, the only way to make the jit really faster;
-* native `str`;
 * a faster single-key lookup in the flat symbol table, to make it the default;
 * ports of newer perl5 features: `builtin::`, stable booleans on top of
   `SVppv_STATIC`, `defer`/`finally`, `^^`, `for my ($k, $v)`, `0o` octals;
