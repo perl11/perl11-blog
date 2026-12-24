@@ -280,9 +280,8 @@ Loops over ints and arrays inside subs gain 11-35%, float code only with the
 `float` option. nbody and spectral-norm gain nothing yet, they only pay for the
 analysis: the inference is per sub, and their file-scope lexicals are captured
 by subs. Types across sub calls, for arguments, return values and captured
-lexicals, are the next step. Until then it stays on the
-[feature/gh488-types-infer](https://github.com/perl11/cperl/tree/feature/gh488-types-infer)
-branch.
+lexicals, are the next step. It is merged, but only active with
+`use types::infer`.
 
 # Subs, the inliner and the op cloner
 
