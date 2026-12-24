@@ -23,7 +23,9 @@ I took the indeyets fork from github, which collected the extensions,
 merged the node code of the perl copy, fixed the library and the
 extensions, and brought it to YAML 1.2.
 [syck 0.70](https://github.com/rurban/syck/releases/tag/0.70)
-is out. It passes the full
+is out, and a few hours later
+[0.71](https://github.com/rurban/syck/releases/tag/0.71), with two
+more fixes, see below. Take that. It passes the full
 [yaml-test-suite](https://github.com/yaml/yaml-test-suite), which
 libyaml does not. And because everybody says that syck is so much
 faster than libyaml and nobody has numbers, there are numbers below.
@@ -303,9 +305,10 @@ $ perl -MYAML::Syck -e 'print Load("--- !!binary \x80\x80\x80\x80")' | xxd
 Three bytes of whatever lies before the table. It should be the empty
 string.
 
-Both are fixed in git, with
-[#72](https://github.com/rurban/syck/pull/72). The 0.70 tarball has
-both. Use master until the next release.
+Both are fixed with
+[#72](https://github.com/rurban/syck/pull/72), and released as
+[syck 0.71](https://github.com/rurban/syck/releases/tag/0.71). The
+0.70 tarball has both, do not use it.
 
 # What's next
 
