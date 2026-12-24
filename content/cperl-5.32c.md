@@ -1,5 +1,5 @@
 +++
-date = "2026-12-23"
+date = "2026-12-24"
 title = "cperl 5.32c"
 tags = [ "cperl", "jit", "hash", "symtab" ]
 +++
@@ -239,6 +239,50 @@ numbers first tried to convert both arguments to integers, on every call,
 which perl5 skips. perl 5.44 was faster than cperl on the nbody benchmark
 because of that. With perl5's fast path back, float heavy code is up to 27%
 faster.
+
+**Type inference, `use types::infer`**
+([#488](https://github.com/perl11/cperl/issues/488)): the native ops above need
+declared types. The new XS extension `ext/types-infer` infers them, as `B::CC -O2`
+does for compiled code (see the
+[B::CC stalin post](/blog/bcc-o2-stalin.html)), but for the interpreter. With the
+lexical pragma a hook runs on the pristine optree of each new sub, before the
+inliner cache and the optimizer. It collects a set of types for every lexical
+from all its assignments, to a fixpoint, and marks the ops which are proven
+`int`, `num` or `str`. The optimizer then converts them to the native ops, and
+arrays which only ever hold ints or nums to native arrays. Without the pragma
+nothing changes, and the result with it must be the same as without: `num` is
+only inferred where perl does not observe the difference to its integer
+preferring arithmetic. `use types::infer 'float'` opts into the semantics of a
+declared `num`.
+
+    use types::infer;
+    sub sum ($n) {
+        my $s = 0;
+        for my $i (0 .. $n) { use integer; $s += $i * 2 }
+        $s
+    }
+
+Instructions in millions, on an optimized `-O2` build:
+
+| | without | infer | | float | |
+|---|---:|---:|---:|---:|---:|
+| `perl -e1` | 1.94 | 2.58 | | 2.61 | |
+| int loops | 218.7 | 194.1 | -11% | 194.1 | |
+| `use integer` hash loop | 71.9 | 56.9 | -21% | 57.0 | |
+| float loop with sqrt | 209.3 | 210.0 | | 127.8 | -39% |
+| int and num arrays in subs | 389.8 | 269.5 | -31% | 254.1 | -35% |
+| sieve, array of unknown size | 183.7 | 174.3 | -5% | 174.3 | |
+| sum of a pushed array | 66.0 | 66.8 | | 66.8 | |
+| nbody 2000 | 104.5 | 107.6 | +3% | 107.6 | |
+| spectral-norm 60 | 79.5 | 80.5 | +1% | 80.5 | |
+
+Loops over ints and arrays inside subs gain 11-35%, float code only with the
+`float` option. nbody and spectral-norm gain nothing yet, they only pay for the
+analysis: the inference is per sub, and their file-scope lexicals are captured
+by subs. Types across sub calls, for arguments, return values and captured
+lexicals, are the next step. Until then it stays on the
+[feature/gh488-types-infer](https://github.com/perl11/cperl/tree/feature/gh488-types-infer)
+branch.
 
 # Subs, the inliner and the op cloner
 
